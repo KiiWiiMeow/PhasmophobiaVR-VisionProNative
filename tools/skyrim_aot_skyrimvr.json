@@ -1,0 +1,59 @@
+{
+ "_note": "SkyrimVR AOT module set for the arena at 0x300000000 (exe rebased to 0x308000000), as a template with no machine paths: ${NAME} comes from the environment or tools/vxrt_env.py (defaults under VXRT_PRIVATE_ROOT, default build/private; docs/SETUP_SKYRIM.md). Run it with `python3 tools/vxrt_build.py aot`, or python3 tools/skyrim_aot_pipeline.py --config tools/skyrim_aot_skyrimvr.json --build --target xros --out <new dir under the private root>. SHA-256 pins are of the player's own private files (hashes only are committed). inputs/ holds the Steam DLLs binkw64, openvr_api, steam_api64 (from the game folder) and msvcp140 (from SteamVR's bin/vrwebhelper/win64), copied unmodified by `vxrt_build.py prepare`. The msvcp140 entry is \"pin\": \"recorded\": its sha256 here is the version this was developed with; any genuine x86-64 msvcp140.dll (your SteamVR updates it) is accepted with a note, and its actual hash goes into the module identity, the aot stamp and the skse-capture state. The split profile (the x86 instructions whose ordered access crosses 16 bytes, recorded from a Mac run by tools/skyrim_splits.py, derived from the game, never committed) is REQUIRED for new builds: `vxrt_build.py aot` records it first if it is missing (an exe built without it crashed in SkyrimVRTools, research/2026-11-11-skse-vr-on-aot.md). Its hash is pinned in <file>.sha256 next to it (VXRT_SPLITS_SHA256). The compiler is this checkout's VXRuntime/build/vxrt-aot (hash recorded, not pinned); no runtime block (only --probe needs one).",
+ "original": {
+  "path": "${SKYRIM_ASSET_ROOT}/SkyrimVR.exe",
+  "sha256": "6961efb4f4775a307b0fc9a3d637542c1e090be207d3b09467eab216b7f87971"
+ },
+ "prepared": {
+  "path": "${VXRT_PREPARED_EXE}",
+  "sha256": "8daf05196ecad57963be61614ce4a4cd5c4dc27d222db14e01c262b36b3d46d4"
+ },
+ "exe": {
+  "base": "0x308000000",
+  "part_mb": 16,
+  "splits": {
+   "path": "${VXRT_SPLITS_FILE}",
+   "sha256": "${VXRT_SPLITS_SHA256}"
+  },
+  "roots": null
+ },
+ "dlls": [
+  {
+   "path": "${VXRT_AOT_INPUTS}/binkw64.dll",
+   "sha256": "152aeb57ba9a5c36cc721a61ae69878ad43c7f6c5cfb87904a1eed037496dedd",
+   "base": "0x300000000"
+  },
+  {
+   "path": "${VXRT_AOT_INPUTS}/openvr_api.dll",
+   "sha256": "d079238dae5a1cbfbcba014b644ad550a5c8c088007097a463a94b6ad6f7e184",
+   "base": "0x301000000"
+  },
+  {
+   "path": "${VXRT_AOT_INPUTS}/steam_api64.dll",
+   "sha256": "81321a5cb72ae3f81243fd0b0d8928a063ca09129ab0878573bd36a28422ec4c",
+   "base": "0x302000000"
+  },
+  {
+   "path": "${VXRT_AOT_INPUTS}/msvcp140.dll",
+   "sha256": "0252b3f087712b7fe1ddb3aeb4c391747446cd1a421ffd03ba460fe643e1c48b",
+   "pin": "recorded",
+   "base": "0x303000000"
+  },
+  {
+   "path": "${VXRT_REDIST_DIR}/d3dx9_42.dll",
+   "sha256": "1d6f5aa25ac2f1e55d3fd89cd5b33edd4de3709bf0353c75ab8645cebc087fa5",
+   "base": "0x304000000"
+  },
+  {
+   "path": "${VXRT_REDIST_DIR}/X3DAudio1_7.dll",
+   "sha256": "9460709339701ad471a5cabe6365355f4d586dc4fcb86507c1331839dc555446",
+   "base": "0x305000000"
+  }
+ ],
+ "asset_root": "${SKYRIM_ASSET_ROOT}",
+ "dll_roots": [
+  "${VXRT_REDIST_DIR}",
+  "${STEAMVR_WIN64_DLLS}"
+ ],
+ "jobs": 10
+}

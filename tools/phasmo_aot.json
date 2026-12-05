@@ -1,0 +1,176 @@
+{
+ "_note": "Phasmophobia AOT module set (Mac dev host and visionOS xros).",
+ "original": {
+  "path": "${SKYRIM_ASSET_ROOT}/Phasmophobia.exe",
+  "sha256": "d36e6e7f92984b77298e5dd175d4d23ed0311f202cb7f77caa134bbcb72bf6b8"
+ },
+ "prepared": {
+  "path": "${VXRT_PRIVATE_ROOT}/phasmo/inputs/Phasmophobia.exe",
+  "sha256": "d36e6e7f92984b77298e5dd175d4d23ed0311f202cb7f77caa134bbcb72bf6b8"
+ },
+ "exe": {
+  "base": "0x7000000000",
+  "part_mb": 16,
+  "splits": null,
+  "roots": null
+ },
+ "dlls": [
+  {
+   "path": "${VXRT_PRIVATE_ROOT}/phasmo/inputs/UnityPlayer.dll",
+   "sha256": "655a5322950387a3f394ca8d0fa0ed0350ee9ae9f8a9b9e6a501d192e1f8e0bd",
+   "base": "0x7000200000",
+   "splits": {
+    "path": "${REPO}/tools/profiles/phasmo/splits_UnityPlayer.dll.txt",
+    "sha256": "bddf0750290379964c6080c2e3dcf184d385fdf7357ab18b442df9d8775d3055"
+   },
+   "roots": {
+    "path": "${REPO}/tools/profiles/phasmo/roots_UnityPlayer.dll.txt",
+    "sha256": "ca096b7568fb797d87c7f304586a548f9819bfee81637e9b09dc8da3a0ac5588"
+   }
+  },
+  {
+   "path": "${VXRT_PRIVATE_ROOT}/phasmo/inputs/GameAssembly.dll",
+   "sha256": "25906787952824ef08c2e93c0d7e9ec399b166238932a4be631dad75ac73c7ad",
+   "base": "0x7002400000",
+   "splits": {
+    "path": "${REPO}/tools/profiles/phasmo/splits_GameAssembly.dll.txt",
+    "sha256": "52e99efd59d84e43efc6e06f25f22e190eb501ad2051155071f86b003ff74a50"
+   },
+   "roots": {
+    "path": "${REPO}/tools/profiles/phasmo/roots_GameAssembly.dll.txt",
+    "sha256": "1364ed829d54034468c814557f535911045c5165ac7a19c9c21df85b54a457dc"
+   }
+  },
+  {
+   "path": "${VXRT_PRIVATE_ROOT}/phasmo/inputs/baselib.dll",
+   "sha256": "ac944e1d15c4140c92f8ef7ebbf1e01f744f84af2da9be54204a5d4b7d5b7ecd",
+   "base": "0x7009700000",
+   "splits": {
+    "path": "${REPO}/tools/profiles/phasmo/splits_baselib.dll.txt",
+    "sha256": "c0a0c4744502e0d369ebf1fcbbd3390f7d625bf47121f491a4d81d927d5230d9"
+   },
+   "roots": null
+  },
+  {
+   "path": "${VXRT_PRIVATE_ROOT}/phasmo/inputs/UnityOpenXR.dll",
+   "sha256": "ead7ef76e4d5baef00adce7d407bdcb6efb247007566209ceef1fe1d4111b814",
+   "base": "0x7009900000",
+   "splits": {
+    "path": "${REPO}/tools/profiles/phasmo/splits_UnityOpenXR.dll.txt",
+    "sha256": "3918d014fcfd9df66a043f8431add95cd9414953c8977d7928e5e90428c20995"
+   },
+   "roots": null
+  },
+  {
+   "path": "${VXRT_PRIVATE_ROOT}/phasmo/inputs/lib_burst_generated.dll",
+   "sha256": "f68bf1b5bf328beb2811fdee3207d639346d5c9091de676ba2fc88ea97d13af8",
+   "base": "0x7009b00000",
+   "splits": {
+    "path": "${REPO}/tools/profiles/phasmo/splits_lib_burst_generated.dll.txt",
+    "sha256": "31fa0b08bd2280cc3e95f991bcbd7da473a2bbb87dc692a71ad79f1eb50cc48c"
+   },
+   "roots": null
+  },
+  {
+   "path": "${VXRT_PRIVATE_ROOT}/phasmo/inputs/phonon.dll",
+   "sha256": "cdb1da2ed59fdfa7f52fd2429ff93569a06e3be1c8ae63dddb995029651032cf",
+   "base": "0x7009d00000",
+   "splits": {
+    "path": "${REPO}/tools/profiles/phasmo/splits_phonon.dll.txt",
+    "sha256": "6f2b4e78429b269cd03c30b8fa7aa3bd1d0536656293e5a46ea2211de5d97e1d"
+   },
+   "roots": null
+  },
+  {
+   "path": "${VXRT_PRIVATE_ROOT}/phasmo/inputs/audioplugin_phonon.dll",
+   "sha256": "21f12d269c8c3a0deb2ac36e03b4de50feb0b980c535ad8a2bcbc3b14a89eb33",
+   "base": "0x700a700000",
+   "splits": {
+    "path": "${REPO}/tools/profiles/phasmo/splits_audioplugin_phonon.dll.txt",
+    "sha256": "fa6f909e65a1332fe7b8f8a9e8ec2ea186d8408c3a3ce6ecfb14454ba322503a"
+   },
+   "roots": null
+  },
+  {
+   "path": "${VXRT_PRIVATE_ROOT}/phasmo/inputs/AudioIn.dll",
+   "sha256": "2a483183bcab7734a159b161526b6840e47da956f95615bf53976b09ed81ba0b",
+   "base": "0x700a900000",
+   "splits": null,
+   "roots": null
+  },
+  {
+   "path": "${VXRT_PRIVATE_ROOT}/phasmo/inputs/VivoxNative.dll",
+   "sha256": "a91a8578209084725826533b70dbf7f16a88d8a24a168a94a290ca830805d26d",
+   "base": "0x700ab00000",
+   "splits": {
+    "path": "${REPO}/tools/profiles/phasmo/splits_VivoxNative.dll.txt",
+    "sha256": "bd2197373a81d0ea9b69c51ce9edbb03adf0abc0c75f8bc10ddfa3824990190c"
+   },
+   "roots": null
+  },
+  {
+   "path": "${VXRT_PRIVATE_ROOT}/phasmo/inputs/vivoxsdk.dll",
+   "sha256": "c4ad421712049f8001a2ca794a1774a9e7740dedae5364ff610366fb60544d48",
+   "base": "0x700ad00000",
+   "splits": {
+    "path": "${REPO}/tools/profiles/phasmo/splits_vivoxsdk.dll.txt",
+    "sha256": "7293862a8db5599a25446150853636162640caf8c901090fee219ed0c8dffe7b"
+   },
+   "roots": null
+  },
+  {
+   "path": "${VXRT_PRIVATE_ROOT}/phasmo/inputs/opus_egpv.dll",
+   "sha256": "43de8d4e00b1c23d3b0bf8eb80644f1e6d19771934f2ca1189ed2d25c9fb778d",
+   "base": "0x700ba00000",
+   "splits": null,
+   "roots": null
+  },
+  {
+   "path": "${VXRT_PRIVATE_ROOT}/phasmo/inputs/sqlite3.dll",
+   "sha256": "16ea972f49726bdda6ea48832e636f304f80e17e72f1104eeda09727c682070d",
+   "base": "0x700bc00000",
+   "splits": {
+    "path": "${REPO}/tools/profiles/phasmo/splits_sqlite3.dll.txt",
+    "sha256": "ecf01d1f3b754edf2d2235d360ec71ab86e2df8eb2334857d1d6c2df3f8eafc9"
+   },
+   "roots": null
+  },
+  {
+   "path": "${VXRT_PRIVATE_ROOT}/phasmo/inputs/libRecognissimo.dll",
+   "sha256": "ae2b7e8296ff8b56ea32b4752ef3107b2b33a6c140a21df6178d0f94a8af410c",
+   "base": "0x700be00000",
+   "splits": null,
+   "roots": null
+  },
+  {
+   "path": "${VXRT_PRIVATE_ROOT}/phasmo/inputs/HandheldHelper.dll",
+   "sha256": "e19a0c029450df7e4b0b3ecdd8eed362389c9bcf7cede1301061706f0fedb781",
+   "base": "0x700d800000",
+   "splits": null,
+   "roots": null
+  },
+  {
+   "path": "${VXRT_PRIVATE_ROOT}/phasmo/inputs/LIV_Bridge.dll",
+   "sha256": "1f5688dc2e3b8364eea4155e1f579af6fc37fe4938ee85b9a229a96252c7b2c5",
+   "base": "0x700da00000",
+   "splits": {
+    "path": "${REPO}/tools/profiles/phasmo/splits_LIV_Bridge.dll.txt",
+    "sha256": "52cda5a7cdad86b0434bbb184a359b6a135e26e0d07f7266769c751f0d70457c"
+   },
+   "roots": null
+  },
+  {
+   "path": "${VXRT_PRIVATE_ROOT}/phasmo/inputs/viveport_api64.dll",
+   "sha256": "110924a87fcf4190b224e5fc9f27f99aad925ae29c65da0202f4c25f3f66a91f",
+   "base": "0x700dc00000",
+   "splits": null,
+   "roots": null
+  }
+ ],
+ "asset_root": "${SKYRIM_ASSET_ROOT}",
+ "dll_roots": [
+  "${VXRT_PRIVATE_ROOT}/phasmo/inputs",
+  "${SKYRIM_ASSET_ROOT}/Phasmophobia_Data/Plugins/x86_64"
+ ],
+ "jobs": 12
+}

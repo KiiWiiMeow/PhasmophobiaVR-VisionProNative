@@ -1,0 +1,2575 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index f5eda83..1be32bd 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -9,11 +9,13 @@ repository = "https://github.com/Supreeeme/xrizer"
+ readme = "README.md"
+ 
+ [lib]
+-crate-type = ["cdylib"]
++crate-type = ["cdylib", "staticlib"]
+ 
+ [features]
+ default = ["monado", "git-version"]
+ static-openxr = ["openxr/static"]
++# Explicitly for owned native-provider integration fixtures; never default.
++owned-apple-test = []
+ tracing = ["dep:tracy-client", "openvr/tracing"]
+ monado = ["dep:openxr_mndx_xdev_space"]
+ # Derive the reported version from `git describe`. Disable when building outside
+@@ -59,17 +61,19 @@ serde_json = "1.0.127"
+ slotmap = { workspace = true }
+ time = { version = "0.3.36", features = ["formatting", "local-offset", "macros"] }
+ tracy-client = { workspace = true, features = ["only-localhost", "demangle"], optional = true }
+-egui = "0.31.1"
+-egui-miniquad = "0.16"
+-miniquad = "0.4.8"
+-webbrowser = "1.0.5"
+-glutin_glx_sys = "0.6.0"
+ libc = "0.2.169"
+ derive_more = { workspace = true }
+ gl = "0.14.0"
+ obj = "0.10.2"
+ lz4_flex = { version = "0.12.0", default-features = false, features = ["frame"] }
+ 
++[target.'cfg(not(target_vendor = "apple"))'.dependencies]
++egui = "0.31.1"
++egui-miniquad = "0.16"
++miniquad = "0.4.8"
++webbrowser = "1.0.5"
++glutin_glx_sys = "0.6.0"
++
+ [build-dependencies]
+ anyhow = "1.0.99"
+ shaders = { path = "shaders" }
+diff --git a/build.rs b/build.rs
+index 564781f..e74550e 100644
+--- a/build.rs
++++ b/build.rs
+@@ -3,8 +3,10 @@ use std::env;
+ 
+ fn main() -> Result<(), anyhow::Error> {
+     let out_dir = env::var("OUT_DIR").unwrap();
+-    for path in shaders::compile(&out_dir) {
+-        println!("cargo::rerun-if-changed={}", path.to_str().unwrap());
++    if env::var("CARGO_CFG_TARGET_VENDOR").as_deref() != Ok("apple") {
++        for path in shaders::compile(&out_dir) {
++            println!("cargo::rerun-if-changed={}", path.to_str().unwrap());
++        }
+     }
+ 
+     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
+@@ -16,7 +18,7 @@ fn main() -> Result<(), anyhow::Error> {
+     // Object name and platform directory logic is generally based on a couple of pieces of openvr_api code:
+     //  - platform directory names: https://github.com/ValveSoftware/openvr/blob/ae46a8dd0172580648c8922658a100439115d3eb/src/vrcore/pathtools_public.h#L127-L157
+     //  - general logic and special cases: https://github.com/ValveSoftware/openvr/blob/ae46a8dd0172580648c8922658a100439115d3eb/src/openvr_api_public.cpp#L128-L144
+-    // The android and macos platforms have been omitted, since we are currently uninterested in supporting them.
++    // The Apple path is a static build seam; the native backend is not implemented yet.
+ 
+     let vrclient_name = match (target_os, target_arch) {
+         ("windows", "x86_64") => "vrclient_x64",
+@@ -28,6 +30,7 @@ fn main() -> Result<(), anyhow::Error> {
+         ("linux", "x86") => "bin/",
+         ("linux", "x86_64") => "bin/linux64/",
+         ("linux", "aarch64") => "bin/linuxarm64/",
++        ("macos" | "visionos", "aarch64") => "bin/darwinarm64/",
+         _ => return Err(anyhow!("Unsupported platform: {target_os}/{target_arch}")),
+     };
+ 
+diff --git a/src/apple_provider.rs b/src/apple_provider.rs
+new file mode 100644
+index 0000000..a6fcaaf
+--- /dev/null
++++ b/src/apple_provider.rs
+@@ -0,0 +1,72 @@
++//! Explicit native provider entry registration; it does not enable Init.
++use openxr::{self as xr, sys};
++use std::sync::OnceLock;
++static PROVIDER: OnceLock<sys::pfn::GetInstanceProcAddr> = OnceLock::new();
++
++/// The native function and its host context must remain live for process life.
++/// Configuring an entry is not proof of a usable session, graphics, or input.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn xrizer_configure_openxr_provider(fp: Option<sys::pfn::GetInstanceProcAddr>) -> i32 {
++    let Some(fp) = fp else { return -1; };
++    if unsafe { xr::Entry::from_get_instance_proc_addr(fp) }.is_err() { return -1; }
++    if PROVIDER.set(fp).is_err() { return -1; }
++    0
++}
++
++pub fn entry() -> xr::Result<xr::Entry> {
++    let fp = *PROVIDER.get().ok_or(sys::Result::ERROR_RUNTIME_UNAVAILABLE)?;
++    unsafe { xr::Entry::from_get_instance_proc_addr(fp) }
++}
++
++// Local provider private native query, not a standard OpenXR extension. It
++// describes only optical eye geometry; it is not a tracked pose or frame.
++#[repr(C)]
++#[derive(Copy, Clone)]
++struct StaticViewGeometry {
++    version: u32,
++    struct_size: u32,
++    geometry_id: u64,
++    head_from_eye: [xr::Posef; 2],
++    fov: [xr::Fovf; 2],
++}
++pub fn static_views(instance: &xr::Instance, system: xr::SystemId) -> xr::Result<[xr::View; 2]> {
++    type Get = unsafe extern "system" fn(sys::Instance, sys::SystemId, *mut StaticViewGeometry) -> sys::Result;
++    let mut raw = None;
++    let result = unsafe { (instance.entry().fp().get_instance_proc_addr)(instance.as_raw(), c"xrGetVxStaticViewGeometry".as_ptr(), &mut raw) };
++    if result != sys::Result::SUCCESS { return Err(result); }
++    let Some(raw) = raw else { return Err(sys::Result::ERROR_FUNCTION_UNSUPPORTED); };
++    let get: Get = unsafe { std::mem::transmute(raw) };
++    let mut geometry = StaticViewGeometry { version: 1, struct_size: std::mem::size_of::<StaticViewGeometry>() as u32,
++        geometry_id: 0, head_from_eye: [xr::Posef::IDENTITY; 2], fov: [xr::Fovf::default(); 2] };
++    let result = unsafe { get(instance.as_raw(), system, &mut geometry) };
++    if result != sys::Result::SUCCESS { return Err(result); }
++    if geometry.version != 1 || geometry.struct_size < std::mem::size_of::<StaticViewGeometry>() as u32 || geometry.geometry_id == 0 {
++        return Err(sys::Result::ERROR_RUNTIME_FAILURE);
++    }
++    for i in 0..2 {
++        let p = geometry.head_from_eye[i]; let f = geometry.fov[i];
++        let q = [p.orientation.x,p.orientation.y,p.orientation.z,p.orientation.w];
++        let norm: f32 = q.iter().map(|v| v*v).sum();
++        if !q.iter().all(|v| v.is_finite()) || !norm.is_finite() || (norm-1.0).abs()>0.001 ||
++            ![p.position.x,p.position.y,p.position.z,f.angle_left,f.angle_right,f.angle_up,f.angle_down].iter().all(|v| v.is_finite()) ||
++            f.angle_left>=f.angle_right || f.angle_down>=f.angle_up ||
++            f.angle_left<=-std::f32::consts::FRAC_PI_2 || f.angle_right>=std::f32::consts::FRAC_PI_2 ||
++            f.angle_down<=-std::f32::consts::FRAC_PI_2 || f.angle_up>=std::f32::consts::FRAC_PI_2 {
++            return Err(sys::Result::ERROR_RUNTIME_FAILURE);
++        }
++    }
++    Ok(std::array::from_fn(|i| xr::View { pose: geometry.head_from_eye[i], fov: geometry.fov[i] }))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn explicit_registration_loads_entry_only() {
++        assert!(entry().is_err());
++        assert_eq!(unsafe { xrizer_configure_openxr_provider(None) }, -1);
++        assert_eq!(unsafe { xrizer_configure_openxr_provider(Some(fakexr::get_instance_proc_addr)) }, 0);
++        assert!(entry().is_ok());
++        assert_eq!(unsafe { xrizer_configure_openxr_provider(Some(fakexr::get_instance_proc_addr)) }, -1);
++    }
++}
+diff --git a/src/clientcore.rs b/src/clientcore.rs
+index 1590702..abdae64 100644
+--- a/src/clientcore.rs
++++ b/src/clientcore.rs
+@@ -202,7 +202,10 @@ impl IVRClientCore003_Interface for ClientCore {
+         std::ptr::null()
+     }
+     fn BIsHmdPresent(&self) -> bool {
+-        true
++        #[cfg(target_vendor = "apple")]
++        { self.openxr.read().ok().and_then(|data| data.as_ref().map(|xr| xr.instance.system(openxr::FormFactor::HEAD_MOUNTED_DISPLAY).is_ok())).unwrap_or(false) }
++        #[cfg(not(target_vendor = "apple"))]
++        { true }
+     }
+     fn GetGenericInterface(
+         &self,
+@@ -333,6 +336,23 @@ impl<T: InterfaceImpl> Injected<T> {
+             .downcast()
+             .unwrap()
+     }
++
++    /// Like force, but leaves the interface absent if initialization fails.
++    pub fn try_force<E>(&self, init: impl FnOnce(&Injector) -> Result<T, E>) -> Result<Arc<T>, E> {
++        if let Some(item) = self.get() { return Ok(item); }
++        let injector = Injector { store: self.store.clone() };
++        let mut store = self.store.lock().unwrap();
++        let item = match store.entry::<T>() {
++            Entry::Occupied(entry) => entry.get().clone(),
++            Entry::Vacant(entry) => {
++                let value: Arc<ErasedInterface> = Arc::new(init(&injector)?);
++                entry.insert(value.clone());
++                value
++            }
++        };
++        let _ = self.item.set(Arc::downgrade(&item));
++        Ok(item.downcast().unwrap())
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -370,6 +390,18 @@ mod tests {
+     interface!(Interface3(Injected<Interface1>), c"three");
+     interface!(Interface4(Injected<Interface1>), c"four");
+ 
++    #[test]
++    fn try_force_failure_does_not_poison_or_insert_interface() {
++        let core = ClientCore::new(c"IVRClientCore_003").unwrap();
++        core.try_interface(c"two", |injector| Interface2(injector.inject()));
++        let interface = core.get_interface::<Interface2>().unwrap();
++        assert!(matches!(interface.0.try_force(|_| Err::<Interface1, _>("unavailable")), Err("unavailable")));
++        assert!(interface.0.get().is_none());
++        let first = interface.0.try_force(|_| Ok::<_, &str>(Interface1)).unwrap();
++        let second = interface.0.try_force(|_| Err::<Interface1, _>("must not run")).unwrap();
++        assert!(Arc::ptr_eq(&first, &second));
++    }
++
+     impl<T: std::fmt::Debug + InterfaceImpl> std::fmt::Debug for Injected<T> {
+         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+             f.write_fmt(format_args!(
+diff --git a/src/compositor.rs b/src/compositor.rs
+index 6eaebd6..d726f0b 100644
+--- a/src/compositor.rs
++++ b/src/compositor.rs
+@@ -99,55 +99,63 @@ impl Compositor {
+         }
+     }
+ 
+-    fn maybe_wait_frame(&self, session_data: &SessionData) {
++    fn maybe_wait_frame(&self, session_data: &SessionData) -> bool {
+         tracy_span!();
++        if *self.frame_state.lock().unwrap() == FrameState::Waited { return false; }
+         let mut frame_lock = { session_data.comp_data.0.lock().unwrap() };
+-        self.frame_state
+-            .lock()
+-            .unwrap()
+-            .advance_to(FrameState::Waited);
+         let Some(ctrl) = frame_lock.as_mut() else {
+             debug!("no frame controller - not starting frame");
+-            return;
++            #[cfg(not(target_vendor = "apple"))]
++            return self.frame_state.lock().unwrap().advance_to(FrameState::Waited);
++            #[cfg(target_vendor = "apple")]
++            {
++                warn!("maybe_wait_frame: no frame controller on Apple");
++                return false;
++            }
+         };
+ 
+         #[macros::any_graphics(DynFrameController)]
+         fn wait_frame<G: GraphicsBackend + 'static>(
+             ctrl: &mut FrameController<G>,
+-        ) -> (xr::Time, i64) {
++        ) -> Option<(xr::Time, i64)> {
+             ctrl.wait_frame()
+         }
+ 
+-        let (display_time, display_period) = ctrl.with_any_graphics_mut::<wait_frame>(());
++        let Some((display_time, display_period)) = ctrl.with_any_graphics_mut::<wait_frame>(()) else { return false; };
+         self.openxr.display_time.set(display_time);
++        #[cfg(target_vendor = "apple")]
++        self.openxr.frame_observed.store(true, Ordering::Release);
+         self.openxr
+             .display_period_nanos
+             .store(display_period, Ordering::Relaxed);
++        self.frame_state.lock().unwrap().advance_to(FrameState::Waited)
+     }
+ 
+-    fn maybe_begin_frame(&self, session_data: &SessionData) {
++    fn maybe_begin_frame(&self, session_data: &SessionData) -> bool {
+         tracy_span!();
+         let mut frame_lock = { session_data.comp_data.0.lock().unwrap() };
+-        if !self
+-            .frame_state
+-            .lock()
+-            .unwrap()
+-            .advance_to(FrameState::Begun)
+-        {
++        if *self.frame_state.lock().unwrap() != FrameState::Waited {
+             debug!("not starting frame - already begun or submitted");
+-            return;
++            return false;
+         };
+         let Some(ctrl) = frame_lock.as_mut() else {
+             debug!("no frame controller - not starting frame");
+-            return;
++            #[cfg(not(target_vendor = "apple"))]
++            return self.frame_state.lock().unwrap().advance_to(FrameState::Begun);
++            #[cfg(target_vendor = "apple")]
++            return false;
+         };
+ 
+         #[macros::any_graphics(DynFrameController)]
+-        fn begin_frame<G: GraphicsBackend + 'static>(ctrl: &mut FrameController<G>) {
++        fn begin_frame<G: GraphicsBackend + 'static>(ctrl: &mut FrameController<G>) -> bool {
+             ctrl.begin_frame()
+         }
+ 
+-        ctrl.with_any_graphics_mut::<begin_frame>(());
++        if !ctrl.with_any_graphics_mut::<begin_frame>(()) {
++            warn!("maybe_begin_frame: begin_frame returned false");
++            return false;
++        }
++        self.frame_state.lock().unwrap().advance_to(FrameState::Begun)
+     }
+ 
+     pub fn initialize_real_session(
+@@ -169,7 +177,8 @@ impl Compositor {
+         {
+             let b_texture =
+                 G::get_texture(texture).ok_or(vr::EVRCompositorError::InvalidTexture)?;
+-            let info = backend.swapchain_info_for_texture(b_texture, bounds, texture.eColorSpace);
++            let info = backend.try_swapchain_info_for_texture(b_texture, bounds, texture.eColorSpace)
++                .map_err(|_| vr::EVRCompositorError::InvalidTexture)?;
+             Ok(TempBackendData {
+                 backend,
+                 swapchain_create_info: Some(info),
+@@ -183,8 +192,15 @@ impl Compositor {
+         *self.tmp_backend.lock().unwrap() = Some(tmp_backend);
+ 
+         info!("Creating real backend for texture type {:?}", texture.eType);
+-        self.openxr.restart_session();
+-        Ok(())
++        #[cfg(target_vendor = "apple")]
++        let ready = self.openxr.promote_initial_metal_session();
++        #[cfg(not(target_vendor = "apple"))]
++        let ready = self.openxr.restart_session();
++        if ready {
++            Ok(())
++        } else {
++            Err(vr::EVRCompositorError::RequestFailed)
++        }
+     }
+ }
+ 
+@@ -293,10 +309,10 @@ impl openxr_data::Compositor for Compositor {
+         trace!("returning to {old_state:?} frame state");
+         match old_state {
+             FrameState::Submitted => {}
+-            FrameState::Waited => self.maybe_wait_frame(session_data),
++            FrameState::Waited => { let _ = self.maybe_wait_frame(session_data); },
+             FrameState::Begun => {
+-                self.maybe_wait_frame(session_data);
+-                self.maybe_begin_frame(session_data);
++                let _ = self.maybe_wait_frame(session_data);
++                let _ = self.maybe_begin_frame(session_data);
+             }
+         }
+     }
+@@ -359,8 +375,7 @@ impl vr::IVRCompositor029_Interface for Compositor {
+         }
+ 
+         let session_data = self.openxr.session_data.get();
+-        self.maybe_begin_frame(&session_data);
+-        vr::EVRCompositorError::None
++        if self.maybe_begin_frame(&session_data) { vr::EVRCompositorError::None } else { vr::EVRCompositorError::RequestFailed }
+     }
+     fn SetExplicitTimingMode(&self, timing_mode: vr::EVRCompositorTimingMode) {
+         debug!("Setting timing mode to {timing_mode:?}");
+@@ -652,7 +667,7 @@ impl vr::IVRCompositor029_Interface for Compositor {
+             system: &System,
+             display_time: xr::Time,
+             overlays: Option<&OverlayMan>,
+-        ) where
++        ) -> bool where
+             for<'b> &'b crate::overlay::AnySwapchainMap:
+                 TryInto<&'b crate::overlay::SwapchainMap<G::Api>, Error: std::fmt::Display>,
+         {
+@@ -662,12 +677,16 @@ impl vr::IVRCompositor029_Interface for Compositor {
+         let session_data = self.openxr.session_data.get();
+         let mut frame_lock = session_data.comp_data.0.lock().unwrap();
+         let Some(ctrl) = frame_lock.as_mut() else {
+-            debug!("no frame controller - not presenting frame");
++            warn!("PostPresentHandoff: no frame controller - not presenting frame");
+             return;
+         };
+ 
+-        if *self.frame_state.lock().unwrap() != FrameState::Begun {
+-            return;
++        {
++            let state = *self.frame_state.lock().unwrap();
++            if state != FrameState::Begun {
++                warn!("PostPresentHandoff: frame state is {state:?}, not Begun - nothing presented");
++                return;
++            }
+         }
+ 
+         trace!("presenting frame");
+@@ -675,12 +694,15 @@ impl vr::IVRCompositor029_Interface for Compositor {
+         let display_time = self.openxr.display_time.get();
+         let overlays = self.overlays.get();
+ 
+-        ctrl.with_any_graphics_mut::<end_frame>((
++        if !ctrl.with_any_graphics_mut::<end_frame>((
+             &session_data,
+             &system,
+             display_time,
+             overlays.as_deref(),
+-        ));
++        )) {
++            warn!("PostPresentHandoff: end_frame returned false - frame stays Begun");
++            return;
++        }
+ 
+         self.frame_state
+             .lock()
+@@ -820,7 +842,9 @@ impl vr::IVRCompositor029_Interface for Compositor {
+             return vr::EVRCompositorError::RequestFailed;
+         }
+ 
+-        let input = self.input.force(|_| Input::new(self.openxr.clone()));
++        let Ok(input) = self.input.try_force(|_| Input::try_new(self.openxr.clone())) else {
++            return vr::EVRCompositorError::RequestFailed;
++        };
+ 
+         let Some(pose) = input.get_device_pose(device_index, None) else {
+             return vr::EVRCompositorError::RequestFailed;
+@@ -844,24 +868,24 @@ impl vr::IVRCompositor029_Interface for Compositor {
+         game_pose_count: u32,
+     ) -> vr::EVRCompositorError {
+         tracy_span!("GetLastPoses impl");
+-        if render_pose_count == 0 {
++        if (render_pose_count != 0 && render_pose_array.is_null()) || (game_pose_count != 0 && game_pose_array.is_null()) {
++            return vr::EVRCompositorError::RequestFailed;
++        }
++        if render_pose_count == 0 && game_pose_count == 0 {
+             return vr::EVRCompositorError::None;
+         }
+-        let render_poses = unsafe {
+-            std::slice::from_raw_parts_mut(render_pose_array, render_pose_count as usize)
++        let Ok(input) = self.input.try_force(|_| Input::try_new(self.openxr.clone())) else {
++            return vr::EVRCompositorError::RequestFailed;
+         };
+-        self.input
+-            .force(|_| Input::new(self.openxr.clone()))
+-            .get_poses(render_poses, None);
+-
+-        // Not entirely sure how the game poses are supposed to differ from the render poses,
+-        // but a lot of games use the game pose array for controller positions.
++        if render_pose_count > 0 {
++            let render_poses = unsafe { std::slice::from_raw_parts_mut(render_pose_array, render_pose_count as usize) };
++            input.get_poses(render_poses, None);
++        }
++        // xrizer currently uses the same latched poses for game and render.
++        // Populate separately so unequal counts and game-only calls are safe.
+         if game_pose_count > 0 {
+-            let game_poses = unsafe {
+-                std::slice::from_raw_parts_mut(game_pose_array, game_pose_count as usize)
+-            };
+-            assert!(game_poses.len() <= render_poses.len());
+-            game_poses.copy_from_slice(&render_poses[0..game_poses.len()]);
++            let game_poses = unsafe { std::slice::from_raw_parts_mut(game_pose_array, game_pose_count as usize) };
++            input.get_poses(game_poses, None);
+         }
+ 
+         vr::EVRCompositorError::None
+@@ -875,6 +899,22 @@ impl vr::IVRCompositor029_Interface for Compositor {
+         game_pose_count: u32,
+     ) -> vr::EVRCompositorError {
+         tracy_span!("WaitGetPoses impl");
++        #[cfg(target_vendor = "apple")]
++        {
++            let needs_promotion = !self.openxr.session_data.get().is_real_session();
++            if needs_promotion {
++                let Some(backend) = crate::graphics_backends::MetalData::new() else {
++                    return vr::EVRCompositorError::RequestFailed;
++                };
++                *self.tmp_backend.lock().unwrap() = Some(TempBackendData {
++                    backend,
++                    swapchain_create_info: None,
++                }.into());
++                if !self.openxr.promote_initial_metal_session() {
++                    return vr::EVRCompositorError::RequestFailed;
++                }
++            }
++        }
+         // This should be called every frame - we must regularly poll events
+         self.openxr.poll_events();
+         self.focused.call_once(|| {});
+@@ -892,19 +932,28 @@ impl vr::IVRCompositor029_Interface for Compositor {
+ 
+             if *self.frame_state.lock().unwrap() == FrameState::Waited {
+                 // discard frame
+-                self.maybe_begin_frame(&session_data);
++                if !self.maybe_begin_frame(&session_data) {
++                    warn!("WaitGetPoses: discarding a waited frame failed (state {:?})", *self.frame_state.lock().unwrap());
++                    return vr::EVRCompositorError::RequestFailed;
++                }
++            }
++            if !self.maybe_wait_frame(&session_data) {
++                warn!("WaitGetPoses: wait frame failed (state {:?})", *self.frame_state.lock().unwrap());
++                return vr::EVRCompositorError::RequestFailed;
+             }
+-            self.maybe_wait_frame(&session_data);
+ 
+             if timing_mode == vr::EVRCompositorTimingMode::Implicit {
+-                self.maybe_begin_frame(&session_data);
++                if !self.maybe_begin_frame(&session_data) {
++                    warn!("WaitGetPoses: begin frame failed (state {:?})", *self.frame_state.lock().unwrap());
++                    return vr::EVRCompositorError::RequestFailed;
++                }
+             }
+         }
+         if let Some(system) = self.system.get() {
+             system.reset_views();
+         }
+         if let Some(input) = self.input.get() {
+-            input.frame_start_update();
++            if input.frame_start_update().is_err() { return vr::EVRCompositorError::RequestFailed; }
+         }
+ 
+         self.GetLastPoses(
+@@ -1025,12 +1074,48 @@ struct SwapchainData<G: xr::Graphics> {
+     initial_format: G::Format,
+ }
+ 
++// openxr 0.21's wait_image treats the positive XR_TIMEOUT_EXPIRED result as
++// success. Apple must preserve the lease and retry unless the provider returns
++// exactly XR_SUCCESS. Use raw dispatch consistently so its wrapper's private
++// `waited` flag is not desynchronized.
++#[cfg(target_vendor = "apple")]
++fn image_result(result: xr::sys::Result) -> Result<(), ()> {
++    if result == xr::sys::Result::SUCCESS { Ok(()) } else { Err(()) }
++}
++#[cfg(target_vendor = "apple")]
++fn acquire_image<G: xr::Graphics>(s: &mut xr::Swapchain<G>) -> Result<u32, ()> {
++    let mut index = 0;
++    let result = unsafe { (s.instance().fp().acquire_swapchain_image)(s.as_raw(), std::ptr::null(), &mut index) };
++    image_result(result)?;
++    Ok(index)
++}
++#[cfg(not(target_vendor = "apple"))]
++fn acquire_image<G: xr::Graphics>(s: &mut xr::Swapchain<G>) -> Result<u32, ()> { s.acquire_image().map_err(|_| ()) }
++
++#[cfg(target_vendor = "apple")]
++fn wait_image<G: xr::Graphics>(s: &mut xr::Swapchain<G>) -> Result<(), ()> {
++    let info = xr::sys::SwapchainImageWaitInfo { ty: xr::sys::StructureType::SWAPCHAIN_IMAGE_WAIT_INFO, next: std::ptr::null(), timeout: xr::Duration::INFINITE };
++    let result = unsafe { (s.instance().fp().wait_swapchain_image)(s.as_raw(), &info) };
++    image_result(result)
++}
++#[cfg(not(target_vendor = "apple"))]
++fn wait_image<G: xr::Graphics>(s: &mut xr::Swapchain<G>) -> Result<(), ()> { s.wait_image(xr::Duration::INFINITE).map_err(|_| ()) }
++
++#[cfg(target_vendor = "apple")]
++fn release_image<G: xr::Graphics>(s: &mut xr::Swapchain<G>) -> Result<(), ()> {
++    let result = unsafe { (s.instance().fp().release_swapchain_image)(s.as_raw(), std::ptr::null()) };
++    image_result(result)
++}
++#[cfg(not(target_vendor = "apple"))]
++fn release_image<G: xr::Graphics>(s: &mut xr::Swapchain<G>) -> Result<(), ()> { s.release_image().map_err(|_| ()) }
++
+ struct FrameController<G: GraphicsBackend> {
+     stream: xr::FrameStream<G::Api>,
+     waiter: xr::FrameWaiter,
+     swapchain_data: Option<SwapchainData<G::Api>>,
+     image_index: usize,
+     image_acquired: bool,
++    image_waited: bool,
+     should_render: bool,
+     app_suspend_render: bool,
+     app_fade_grid: bool,
+@@ -1045,39 +1130,21 @@ impl<G: GraphicsBackend> FrameController<G> {
+         session_data: &SessionData,
+         create_info: &mut xr::SwapchainCreateInfo<G::Api>,
+         backend: &mut G,
+-    ) -> (xr::Swapchain<G::Api>, <G::Api as xr::Graphics>::Format)
++    ) -> Result<(xr::Swapchain<G::Api>, <G::Api as xr::Graphics>::Format), vr::EVRCompositorError>
+     where
+         for<'a> &'a openxr_data::GraphicalSession:
+             TryInto<&'a openxr_data::Session<G::Api>, Error: std::fmt::Display>,
+         <G::Api as xr::Graphics>::Format: PartialEq + std::fmt::Debug,
+     {
+-        assert!(
+-            is_valid_swapchain_info(create_info),
+-            "Recreating swapchain with invalid dimensions {}x{}",
+-            create_info.width,
+-            create_info.height
+-        );
++        if !is_valid_swapchain_info(create_info) { return Err(vr::EVRCompositorError::InvalidTexture); }
+ 
+         let initial_format = create_info.format;
+         session_data.check_format::<G>(create_info);
+ 
+-        let swapchain = session_data
+-            .create_swapchain(create_info)
+-            .unwrap_or_else(|err| {
+-                panic!(
+-                    "Failed to create swapchain: {err} (info: {:#?})",
+-                    [
+-                        ("create_flags", format!("{:?}", create_info.create_flags)),
+-                        ("width", create_info.width.to_string()),
+-                        ("height", create_info.height.to_string()),
+-                        ("sample_count", create_info.sample_count.to_string())
+-                    ]
+-                )
+-            });
++        let swapchain = session_data.create_swapchain(create_info)
++            .map_err(|_| vr::EVRCompositorError::RequestFailed)?;
+ 
+-        let images = swapchain
+-            .enumerate_images()
+-            .expect("Failed to enumerate swapchain images");
++        let images = swapchain.enumerate_images().map_err(|_| vr::EVRCompositorError::RequestFailed)?;
+ 
+         backend.store_swapchain_images(images, create_info.format);
+         debug!(
+@@ -1085,7 +1152,7 @@ impl<G: GraphicsBackend> FrameController<G> {
+             create_info.width, create_info.height, create_info.format
+         );
+ 
+-        (swapchain, initial_format)
++        Ok((swapchain, initial_format))
+     }
+ 
+     fn new(
+@@ -1103,7 +1170,7 @@ impl<G: GraphicsBackend> FrameController<G> {
+         let swapchain_data = if let Some(mut info) = create_info {
+             is_valid_swapchain_info(&info).then(|| {
+                 let (swapchain, initial_format) =
+-                    Self::init_swapchain(session_data, &mut info, &mut backend);
++                    Self::init_swapchain(session_data, &mut info, &mut backend).expect("Failed to initialize restart swapchain");
+                 SwapchainData {
+                     swapchain,
+                     info,
+@@ -1120,6 +1187,7 @@ impl<G: GraphicsBackend> FrameController<G> {
+             swapchain_data,
+             image_index: 0,
+             image_acquired: false,
++            image_waited: false,
+             should_render: false,
+             app_suspend_render: false,
+             app_fade_grid: false,
+@@ -1133,79 +1201,99 @@ impl<G: GraphicsBackend> FrameController<G> {
+         &mut self,
+         session_data: &SessionData,
+         mut create_info: xr::SwapchainCreateInfo<G::Api>,
+-    ) where
++    ) -> Result<(), vr::EVRCompositorError> where
+         for<'a> &'a openxr_data::GraphicalSession:
+             TryInto<&'a openxr_data::Session<G::Api>, Error: std::fmt::Display>,
+         <G::Api as xr::Graphics>::Format: PartialEq + std::fmt::Debug,
+     {
++        if self.image_acquired { return Err(vr::EVRCompositorError::RequestFailed); }
+         let (swapchain, initial_format) =
+-            Self::init_swapchain(session_data, &mut create_info, &mut self.backend);
++            Self::init_swapchain(session_data, &mut create_info, &mut self.backend)?;
+ 
+         self.swapchain_data = Some(SwapchainData {
+             swapchain,
+             info: create_info,
+             initial_format,
+         });
+-        self.acquire_swapchain_image();
++        self.acquire_swapchain_image()?;
+         self.eyes_submitted = Default::default();
++        Ok(())
+     }
+ 
+-    fn acquire_swapchain_image(&mut self) {
++    fn acquire_swapchain_image(&mut self) -> Result<(), vr::EVRCompositorError> {
+         let swapchain = &mut self
+             .swapchain_data
+             .as_mut()
+             .expect("Can't acquire swapchain image with no swapchain!")
+             .swapchain;
+ 
+-        self.image_index = swapchain
+-            .acquire_image()
+-            .expect("Failed to acquire swapchain image") as usize;
++        if !self.image_acquired {
++            self.image_index = acquire_image(swapchain).map_err(|_| vr::EVRCompositorError::RequestFailed)? as usize;
++            self.image_acquired = true;
++            self.image_waited = false;
++        }
+ 
+         trace!("waiting image");
+         {
+             tracy_span!("wait swapchain image");
+-            swapchain
+-                .wait_image(xr::Duration::INFINITE)
+-                .expect("Failed to wait for swapchain image");
++            if !self.image_waited {
++                wait_image(swapchain).map_err(|_| vr::EVRCompositorError::RequestFailed)?;
++                self.image_waited = true;
++            }
+         }
+-
+-        self.image_acquired = true;
++        Ok(())
+     }
+ 
+-    fn wait_frame(&mut self) -> (xr::Time, i64) {
++    fn wait_frame(&mut self) -> Option<(xr::Time, i64)> {
+         let frame_state = {
+             tracy_span!("wait frame");
+-            self.waiter.wait().unwrap()
++            match self.waiter.wait() {
++                Ok(state) => state,
++                Err(error) => {
++                    warn!("wait_frame: xrWaitFrame failed: {error:?}");
++                    return None;
++                }
++            }
+         };
+         self.should_render = frame_state.should_render && !self.app_suspend_render;
+-        (
++        Some((
+             frame_state.predicted_display_time,
+             frame_state.predicted_display_period.as_nanos(),
+-        )
++        ))
+     }
+ 
+-    fn begin_frame(&mut self) {
++    fn begin_frame(&mut self) -> bool {
+         if self.image_acquired {
++            if self.acquire_swapchain_image().is_err() { return false; }
+             tracy_span!("release old swapchain image");
+-            self.swapchain_data
++            if release_image(&mut self.swapchain_data
+                 .as_mut()
+                 .expect("Image is acquired, yet we have no swapchain?")
+-                .swapchain
+-                .release_image()
+-                .unwrap();
++                .swapchain)
++                .is_err() { return false; }
++            self.image_acquired = false;
++            self.image_waited = false;
+         }
+ 
+-        if self.swapchain_data.is_some() {
+-            self.acquire_swapchain_image();
++        #[cfg(target_vendor = "apple")]
++        let acquire_for_frame = self.should_render;
++        #[cfg(not(target_vendor = "apple"))]
++        let acquire_for_frame = true;
++        if acquire_for_frame && self.swapchain_data.is_some() {
++            if self.acquire_swapchain_image().is_err() { return false; }
+         }
+ 
+         {
+             tracy_span!("begin frame");
+-            self.stream.begin().expect("Couldn't begin frame");
++            if let Err(error) = self.stream.begin() {
++                warn!("begin_frame: xrBeginFrame failed: {error:?}");
++                return false;
++            }
+         }
+         self.eyes_submitted = [None; 2];
+         self.submitting_null = false;
+         trace!("frame begin");
++        true
+     }
+ 
+     fn submit_impl(
+@@ -1223,48 +1311,41 @@ impl<G: GraphicsBackend> FrameController<G> {
+             TryInto<&'b openxr_data::Session<G::Api>, Error: std::fmt::Display>,
+         <G::Api as xr::Graphics>::Format: PartialEq + std::fmt::Debug,
+     {
++        #[cfg(target_vendor = "apple")]
++        if !self.should_render { return Err(vr::EVRCompositorError::RequestFailed); }
++        if self.image_acquired && self.image_waited && self.eyes_submitted.iter().all(|eye| eye.is_some()) {
++            let data = self.swapchain_data.as_mut().ok_or(vr::EVRCompositorError::RequestFailed)?;
++            release_image(&mut data.swapchain).map_err(|_| vr::EVRCompositorError::RequestFailed)?;
++            self.image_acquired = false;
++            self.image_waited = false;
++            return Ok(());
++        }
+         // No Man's Sky does this.
+         if self.eyes_submitted[eye as usize].is_some() {
+             return Err(vr::EVRCompositorError::AlreadySubmitted);
+         }
+ 
+         self.eyes_submitted[eye as usize] = if self.should_render {
+-            // Make sure our image dimensions haven't changed.
+-            let new_info = self
+-                .backend
+-                .swapchain_info_for_texture(texture, bounds, color_space);
+-
+-            is_valid_swapchain_info(&new_info)
+-                .then(|| {
+-                    assert!(
+-                        !self.submitting_null,
+-                        "App submitted a null texture and a normal texture in the same frame"
+-                    );
+-
+-                    if !self.swapchain_data.as_ref().is_some_and(|data| {
+-                        is_usable_swapchain(&data.info, data.initial_format, &new_info)
+-                    }) {
+-                        info!("recreating swapchain (for {eye:?})");
+-                        self.recreate_swapchain(session_data, new_info);
+-                    }
+-
+-                    SubmittedEye {
+-                        extent: self.backend.copy_texture_to_swapchain(
+-                            eye,
+-                            texture,
+-                            color_space,
+-                            bounds,
+-                            self.image_index,
+-                            submit_flags,
+-                        ),
+-                        flip_vertically: bounds.vertically_flipped(),
+-                    }
+-                })
+-                .or_else(|| {
+-                    trace!("submitting null this frame");
+-                    self.submitting_null = true;
+-                    Some(Default::default())
+-                })
++            let new_info = self.backend.try_swapchain_info_for_texture(texture, bounds, color_space)
++                .map_err(|_| vr::EVRCompositorError::InvalidTexture)?;
++            if is_valid_swapchain_info(&new_info) {
++                assert!(!self.submitting_null, "App submitted a null texture and a normal texture in the same frame");
++                if !self.swapchain_data.as_ref().is_some_and(|data| {
++                    is_usable_swapchain(&data.info, data.initial_format, &new_info)
++                }) {
++                    info!("recreating swapchain (for {eye:?})");
++                    self.recreate_swapchain(session_data, new_info)?;
++                }
++                self.acquire_swapchain_image()?;
++                let extent = self.backend.try_copy_texture_to_swapchain(
++                    eye, texture, color_space, bounds, self.image_index, submit_flags,
++                ).map_err(|_| vr::EVRCompositorError::InvalidTexture)?;
++                Some(SubmittedEye { extent, flip_vertically: bounds.vertically_flipped() })
++            } else {
++                trace!("submitting null this frame");
++                self.submitting_null = true;
++                Some(Default::default())
++            }
+         } else {
+             Some(Default::default())
+         };
+@@ -1272,11 +1353,12 @@ impl<G: GraphicsBackend> FrameController<G> {
+         trace!("submitted {eye:?}");
+         if self.eyes_submitted.iter().all(|eye| eye.is_some()) {
+             let mut swapchain_data = self.swapchain_data.as_mut();
+-            if let Some(data) = &mut swapchain_data {
++            if let Some(data) = &mut swapchain_data && self.image_acquired {
+                 trace!("releasing image");
+-                data.swapchain.release_image().unwrap();
++                release_image(&mut data.swapchain).map_err(|_| vr::EVRCompositorError::RequestFailed)?;
+             }
+             self.image_acquired = false;
++            self.image_waited = false;
+         }
+ 
+         Ok(())
+@@ -1288,10 +1370,15 @@ impl<G: GraphicsBackend> FrameController<G> {
+         system: &System,
+         display_time: xr::Time,
+         overlays: Option<&OverlayMan>,
+-    ) where
++    ) -> bool where
+         for<'b> &'b crate::overlay::AnySwapchainMap:
+             TryInto<&'b crate::overlay::SwapchainMap<G::Api>, Error: std::fmt::Display>,
+     {
++        if self.image_acquired {
++            #[cfg(target_vendor = "apple")]
++            warn!("Cannot end frame while a swapchain image is acquired (should_render={})", self.should_render);
++            return false;
++        }
+         let mut proj_layer_views = Vec::new();
+ 
+         if self.should_render
+@@ -1305,6 +1392,11 @@ impl<G: GraphicsBackend> FrameController<G> {
+ 
+             let crate::system::ViewData { flags, views } =
+                 system.get_views(session_data.current_origin_as_reference_space());
++            #[cfg(target_vendor = "apple")]
++            if !flags.contains(xr::ViewStateFlags::ORIENTATION_VALID | xr::ViewStateFlags::POSITION_VALID) || views.len() != 2 {
++                warn!("end_frame: views not presentable (flags={flags:?}, views={})", views.len());
++                return false;
++            }
+             proj_layer_views = views
+                 .into_iter()
+                 .enumerate()
+@@ -1368,11 +1460,13 @@ impl<G: GraphicsBackend> FrameController<G> {
+             layers.extend(overlay_layers.iter().map(Deref::deref));
+         }
+ 
+-        self.stream
+-            .end(display_time, xr::EnvironmentBlendMode::OPAQUE, &layers)
+-            .unwrap();
++        if let Err(error) = self.stream.end(display_time, xr::EnvironmentBlendMode::OPAQUE, &layers) {
++            warn!("end_frame: xrEndFrame failed: {error:?} (layers={})", layers.len());
++            return false;
++        }
+ 
+         trace!("frame submitted");
++        true
+     }
+ }
+ 
+diff --git a/src/graphics_backends/metal.rs b/src/graphics_backends/metal.rs
+new file mode 100644
+index 0000000..ed7f2e4
+--- /dev/null
++++ b/src/graphics_backends/metal.rs
+@@ -0,0 +1,136 @@
++//! Apple Metal backend; used only when the host and real provider are connected.
++use super::GraphicsBackend;
++use crate::{metal_graphics, metal_host_bridge::{self, Bridge}};
++use openvr as vr;
++use openxr as xr;
++use std::ffi::c_void;
++
++pub struct MetalData {
++    queue: usize,
++    images: Vec<usize>,
++    format: Option<i64>,
++}
++impl MetalData {
++    pub fn new() -> Option<Self> {
++        metal_host_bridge::with_host(|host| unsafe { Bridge::new(host) }.ok().map(|b| b.queue() as usize))?
++            .map(|queue| Self { queue, images: Vec::new(), format: None })
++    }
++    fn describe(texture: usize, bounds: vr::VRTextureBounds_t, color: vr::EColorSpace) -> Result<(xr::SwapchainCreateInfo<metal_graphics::Metal>, metal_host_bridge::TextureInfo), ()> {
++        metal_host_bridge::with_host(|host| {
++            let bridge = unsafe { Bridge::new(host) }.map_err(|_| ())?;
++            let info = bridge.describe(texture as *mut c_void).map_err(|_| ())?;
++            // No implicit conversion. Gamma and Auto accept an sRGB texture, and
++            // also an UNORM texture whose texels are already gamma-encoded
++            // (the D3D11 R8G8B8A8_UNORM submission). Those texels are copied
++            // as stored. Linear stays UNORM-only.
++            let format_ok = match color {
++                vr::EColorSpace::Auto | vr::EColorSpace::Gamma => matches!(info.format, 70 | 80 | 71 | 81),
++                vr::EColorSpace::Linear => matches!(info.format, 70 | 80),
++            };
++            if !format_ok { return Err(()); }
++            let [u0, v0, u1, v1] = [bounds.uMin, bounds.vMin, bounds.uMax, bounds.vMax];
++            if ![u0,v0,u1,v1].iter().all(|x| x.is_finite() && (0.0..=1.0).contains(x)) || u0 >= u1 || v0 >= v1 { return Err(()); }
++            let px = metal_host_bridge::pixel_coordinate;
++            let (x0,y0,x1,y1) = (px(u0,info.width).ok_or(())?,px(v0,info.height).ok_or(())?,px(u1,info.width).ok_or(())?,px(v1,info.height).ok_or(())?);
++            if x1 <= x0 || y1 <= y0 { return Err(()); }
++            Ok((xr::SwapchainCreateInfo {
++                create_flags: xr::SwapchainCreateFlags::EMPTY,
++                usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT | xr::SwapchainUsageFlags::TRANSFER_DST,
++                format: info.format, sample_count: 1, width: x1 - x0, height: y1 - y0,
++                face_count: 1, array_size: 2, mip_count: 1,
++            }, info))
++        }).ok_or(())?
++    }
++}
++impl GraphicsBackend for MetalData {
++    type Api = metal_graphics::Metal;
++    type OpenVrTexture = usize;
++    type NiceFormat = i64;
++    fn to_nice_format(format: i64) -> i64 { format }
++    fn session_create_info(&self) -> metal_graphics::SessionCreateInfo {
++        metal_graphics::SessionCreateInfo { command_queue: self.queue as *mut c_void }
++    }
++    fn get_texture(texture: &vr::Texture_t) -> Option<usize> {
++        (texture.eType == vr::ETextureType::DirectX && !texture.handle.is_null()).then_some(texture.handle as usize)
++    }
++    fn swapchain_info_for_texture(&self, _: usize, _: vr::VRTextureBounds_t, _: vr::EColorSpace) -> xr::SwapchainCreateInfo<Self::Api> {
++        unreachable!("Metal requires the fallible backend path")
++    }
++    fn try_swapchain_info_for_texture(&self, texture: usize, bounds: vr::VRTextureBounds_t, color: vr::EColorSpace) -> Result<xr::SwapchainCreateInfo<Self::Api>, ()> {
++        Self::describe(texture, bounds, color).map(|(info, _)| info)
++    }
++    fn store_swapchain_images(&mut self, images: Vec<*mut c_void>, format: i64) {
++        self.images = images.into_iter().map(|image| image as usize).collect(); self.format = Some(format);
++    }
++    fn copy_texture_to_swapchain(&self, _: vr::EVREye, _: usize, _: vr::EColorSpace, _: vr::VRTextureBounds_t, _: usize, _: vr::EVRSubmitFlags) -> xr::Extent2Di {
++        unreachable!("Metal requires the fallible backend path")
++    }
++    fn try_copy_texture_to_swapchain(&self, eye: vr::EVREye, texture: usize, color: vr::EColorSpace, bounds: vr::VRTextureBounds_t, image_index: usize, flags: vr::EVRSubmitFlags) -> Result<xr::Extent2Di, ()> {
++        if flags.0 != 0 { return Err(()); }
++        let (info, source_info) = Self::describe(texture, bounds, color)?;
++        if self.format != Some(info.format) { return Err(()); }
++        let dst = *self.images.get(image_index).ok_or(())? as *mut c_void;
++        let (width, height) = metal_host_bridge::with_host(|host| {
++            unsafe { Bridge::new(host) }.map_err(|_| ())?.copy(texture as *mut c_void, dst, eye as u32, color as u32, [bounds.uMin,bounds.vMin,bounds.uMax,bounds.vMax], Some(source_info)).map_err(|_| ())
++        }).ok_or(())??;
++        if width > i32::MAX as u32 || height > i32::MAX as u32 { return Err(()); }
++        Ok(xr::Extent2Di { width: width as i32, height: height as i32 })
++    }
++    fn copy_overlay_to_swapchain(&mut self, _: usize, _: vr::VRTextureBounds_t, _: usize) -> xr::Extent2Di {
++        unreachable!("Metal overlay submissions are rejected")
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::metal_host_bridge::{Host, Texture, CopyRequest, xrizer_configure_metal_host};
++    use std::{mem::size_of, ptr};
++    #[derive(Default)] struct State { releases: u32, copies: u32, fail: bool }
++    fn p(n: usize) -> *mut c_void { n as *mut c_void }
++    unsafe extern "C" fn acquire(ctx: *mut c_void, h: *mut c_void, out: *mut Texture) -> i32 {
++        if h != p(10) { return -1; }
++        let _ = ctx;
++        unsafe { *out = Texture { texture: p(11), device: p(12), lease: p(13), format: 80, width: 64, height: 32, sample_count: 1 }; }
++        0
++    }
++    unsafe extern "C" fn copy(ctx: *mut c_void, r: *const CopyRequest) -> i32 {
++        let state = unsafe { &mut *(ctx as *mut State) };
++        let req = unsafe { &*r };
++        assert_eq!((req.eye, req.x, req.y, req.width, req.height), (1, 16, 0, 32, 32));
++        assert_eq!(req.destination, p(14));
++        state.copies += 1;
++        if state.fail { -1 } else { 0 }
++    }
++    unsafe extern "C" fn release(ctx: *mut c_void, lease: *mut c_void) {
++        assert_eq!(lease, p(13)); unsafe { (*(ctx as *mut State)).releases += 1; }
++    }
++    #[test]
++    fn resolves_and_copies_directx_with_failures() {
++        assert!(MetalData::new().is_none());
++        let state = Box::leak(Box::new(State::default()));
++        let host = Host { abi_version: 1, struct_size: size_of::<Host>() as u32,
++            context: state as *mut _ as *mut _, device: p(12), command_queue: p(15),
++            acquire: Some(acquire), copy_complete: Some(copy), release: Some(release) };
++        assert_eq!(unsafe { xrizer_configure_metal_host(&host) }, 0);
++        assert_eq!(unsafe { xrizer_configure_metal_host(&host) }, -1);
++        let mut backend = MetalData::new().unwrap();
++        let bounds = vr::VRTextureBounds_t { uMin: 0.25, vMin: 0., uMax: 0.75, vMax: 1. };
++        let info = backend.try_swapchain_info_for_texture(10, bounds, vr::EColorSpace::Linear).unwrap();
++        assert_eq!((info.width, info.height, info.array_size, info.format), (32, 32, 2, 80));
++        let gamma = backend.try_swapchain_info_for_texture(10, bounds, vr::EColorSpace::Gamma).unwrap();
++        assert_eq!((gamma.width, gamma.height, gamma.format), (32, 32, 80));
++        let auto = backend.try_swapchain_info_for_texture(10, bounds, vr::EColorSpace::Auto).unwrap();
++        assert_eq!(auto.format, 80);
++        assert!(backend.try_swapchain_info_for_texture(9, bounds, vr::EColorSpace::Linear).is_err());
++        backend.store_swapchain_images(vec![p(14)], 80);
++        let result = backend.try_copy_texture_to_swapchain(vr::EVREye::Right, 10, vr::EColorSpace::Linear, bounds, 0, vr::EVRSubmitFlags(0)).unwrap();
++        assert_eq!((result.width, result.height), (32,32));
++        assert!(backend.try_copy_texture_to_swapchain(vr::EVREye::Right, 10, vr::EColorSpace::Linear, bounds, 1, vr::EVRSubmitFlags(0)).is_err());
++        state.fail = true;
++        assert!(backend.try_copy_texture_to_swapchain(vr::EVREye::Right, 10, vr::EColorSpace::Linear, bounds, 0, vr::EVRSubmitFlags(0)).is_err());
++        assert_eq!(state.copies, 2);
++        assert!(state.releases >= 4);
++        assert!(MetalData::get_texture(&vr::Texture_t { handle: ptr::null_mut(), eType: vr::ETextureType::DirectX, eColorSpace: vr::EColorSpace::Linear }).is_none());
++    }
++}
+diff --git a/src/graphics_backends/vulkan.rs b/src/graphics_backends/vulkan.rs
+index 16f69ad..5cc692d 100644
+--- a/src/graphics_backends/vulkan.rs
++++ b/src/graphics_backends/vulkan.rs
+@@ -607,6 +607,18 @@ struct PipelineData {
+ }
+ 
+ impl PipelineData {
++    #[cfg(target_vendor = "apple")]
++    fn new(
++        _device: &ash::Device,
++        _source_format: vk::Format,
++        _target_format: vk::Format,
++        _sample_count: u32,
++        _images: &[vk::Image],
++    ) -> Self {
++        panic!("Vulkan overlay pipeline is unavailable on Apple; Metal backend is not implemented")
++    }
++
++    #[cfg(not(target_vendor = "apple"))]
+     fn new(
+         device: &ash::Device,
+         source_format: vk::Format,
+diff --git a/src/graphics_backends.rs b/src/graphics_backends.rs
+index cbc1b69..9e9eff6 100644
+--- a/src/graphics_backends.rs
++++ b/src/graphics_backends.rs
+@@ -1,11 +1,17 @@
++#[cfg(not(target_vendor = "apple"))]
+ mod gl;
++#[cfg(target_vendor = "apple")]
++mod metal;
+ mod vulkan;
+ 
+ use derive_more::{From, TryInto};
++#[cfg(not(target_vendor = "apple"))]
+ pub use gl::GlData;
+ use openvr as vr;
+ use openxr as xr;
+ pub use vulkan::VulkanData;
++#[cfg(target_vendor = "apple")]
++pub use metal::MetalData;
+ 
+ pub trait GraphicsBackend: Into<SupportedBackend> {
+     type Api: xr::Graphics + 'static;
+@@ -26,6 +32,13 @@ pub trait GraphicsBackend: Into<SupportedBackend> {
+         color_space: vr::EColorSpace,
+     ) -> xr::SwapchainCreateInfo<Self::Api>;
+ 
++    fn try_swapchain_info_for_texture(
++        &self, texture: Self::OpenVrTexture, bounds: vr::VRTextureBounds_t,
++        color_space: vr::EColorSpace,
++    ) -> Result<xr::SwapchainCreateInfo<Self::Api>, ()> {
++        Ok(self.swapchain_info_for_texture(texture, bounds, color_space))
++    }
++
+     fn store_swapchain_images(
+         &mut self,
+         images: Vec<<Self::Api as xr::Graphics>::SwapchainImage>,
+@@ -42,6 +55,14 @@ pub trait GraphicsBackend: Into<SupportedBackend> {
+         submit_flags: vr::EVRSubmitFlags,
+     ) -> xr::Extent2Di;
+ 
++    fn try_copy_texture_to_swapchain(
++        &self, eye: vr::EVREye, texture: Self::OpenVrTexture,
++        color_space: vr::EColorSpace, bounds: vr::VRTextureBounds_t,
++        image_index: usize, submit_flags: vr::EVRSubmitFlags,
++    ) -> Result<xr::Extent2Di, ()> {
++        Ok(self.copy_texture_to_swapchain(eye, texture, color_space, bounds, image_index, submit_flags))
++    }
++
+     fn copy_overlay_to_swapchain(
+         &mut self,
+         texture: Self::OpenVrTexture,
+@@ -55,6 +76,9 @@ pub trait GraphicsBackend: Into<SupportedBackend> {
+ #[allow(clippy::large_enum_variant)]
+ pub enum SupportedBackend {
+     Vulkan(VulkanData),
++    #[cfg(target_vendor = "apple")]
++    Metal(MetalData),
++    #[cfg(not(target_vendor = "apple"))]
+     OpenGL(GlData),
+     #[cfg(test)]
+     Fake(crate::compositor::FakeGraphicsData),
+@@ -110,7 +134,11 @@ pub trait WithAnyGraphicsOwned<G>: WithAnyGraphicsParams {
+ impl SupportedBackend {
+     pub fn is_texture_type_supported(texture_type: vr::ETextureType) -> bool {
+         match texture_type {
+-            vr::ETextureType::Vulkan | vr::ETextureType::OpenGL => true,
++            vr::ETextureType::Vulkan => true,
++            #[cfg(target_vendor = "apple")]
++            vr::ETextureType::DirectX => crate::metal_host_bridge::with_host(|_| ()).is_some(),
++            #[cfg(not(target_vendor = "apple"))]
++            vr::ETextureType::OpenGL => true,
+             #[cfg(test)]
+             vr::ETextureType::Reserved => true,
+             _ => false,
+@@ -123,6 +151,9 @@ impl SupportedBackend {
+                 let vk_texture = unsafe { &*(texture.handle as *const vr::VRVulkanTextureData_t) };
+                 Some(Self::Vulkan(VulkanData::new(vk_texture)))
+             }
++            #[cfg(target_vendor = "apple")]
++            vr::ETextureType::DirectX => MetalData::new().map(Self::Metal),
++            #[cfg(not(target_vendor = "apple"))]
+             vr::ETextureType::OpenGL => GlData::new().map(Self::OpenGL),
+             #[cfg(test)]
+             vr::ETextureType::Reserved => Some(Self::Fake(
+diff --git a/src/input/devices.rs b/src/input/devices.rs
+index bdd9e70..43a857e 100644
+--- a/src/input/devices.rs
++++ b/src/input/devices.rs
+@@ -334,15 +334,8 @@ pub struct SubactionPaths {
+ }
+ 
+ impl SubactionPaths {
+-    pub fn new(instance: &xr::Instance) -> Self {
+-        let left = instance
+-            .string_to_path("/user/hand/left")
+-            .expect("Failed to convert string to path");
+-        let right = instance
+-            .string_to_path("/user/hand/right")
+-            .expect("Failed to convert string to path");
+-
+-        Self { left, right }
++    pub fn try_new(instance: &xr::Instance) -> xr::Result<Self> {
++        Ok(Self { left: instance.string_to_path("/user/hand/left")?, right: instance.string_to_path("/user/hand/right")? })
+     }
+ }
+ 
+@@ -481,15 +474,17 @@ impl<C: openxr_data::Compositor> Input<C> {
+         for (i, pose) in poses.iter_mut().enumerate() {
+             let device = devices.get_device(i as u32);
+ 
+-            if let Some(device) = device {
+-                *pose = device
++            *pose = if let Some(device) = device {
++                device
+                     .get_pose(
+                         &self.openxr,
+                         &session_data,
+                         origin.unwrap_or(session_data.current_origin),
+                     )
+-                    .unwrap_or_default();
+-            }
++                    .unwrap_or_default()
++            } else {
++                vr::TrackedDevicePose_t::default()
++            };
+         }
+     }
+ 
+diff --git a/src/input/legacy.rs b/src/input/legacy.rs
+index 3099735..6990866 100644
+--- a/src/input/legacy.rs
++++ b/src/input/legacy.rs
+@@ -38,7 +38,7 @@ macro_rules! button_mask_from_ids {
+ }
+ 
+ impl<C: openxr_data::Compositor> Input<C> {
+-    pub fn setup_legacy_actions(&self) {
++    pub fn setup_legacy_actions(&self) -> xr::Result<()> {
+         debug!("setting up legacy actions");
+ 
+         let session_data = self.openxr.session_data.get();
+@@ -47,44 +47,48 @@ impl<C: openxr_data::Compositor> Input<C> {
+             &self.openxr.instance,
+             self.subaction_paths.left,
+             self.subaction_paths.right,
+-        );
++        )?;
+         let input_data = &session_data.input_data;
+ 
+-        profiles::run_for_all_profiles(&mut Runner {
++        let mut runner = Runner {
+             openxr: &self.openxr,
+             input_data,
+             legacy: &legacy,
+-        });
++            error: None,
++        };
++        profiles::run_for_all_profiles(&mut runner);
++        if let Some(error) = runner.error { return Err(error); }
+ 
+         struct Runner<'a, C: openxr_data::Compositor> {
+             openxr: &'a super::OpenXrData<C>,
+             input_data: &'a super::InputSessionData,
+             legacy: &'a LegacyActionData,
++            error: Option<xr::sys::Result>,
+         }
+ 
+         impl<C: openxr_data::Compositor> RunWithProfile for Runner<'_, C> {
+             fn run<P: super::InteractionProfile>(&mut self) {
++                if self.error.is_some() { return; }
+                 if !P::has_required_extensions(&self.openxr.enabled_extensions) {
+                     return;
+                 }
+ 
+-                let conv = super::profiles::InputToXrPath::new(&self.openxr.instance);
++                let conv = super::profiles::InputToXrPath::new_fallible(&self.openxr.instance);
+                 let bindings = P::legacy_bindings(&conv);
+-                self.openxr
+-                    .instance
+-                    .suggest_interaction_profile_bindings(
+-                        self.openxr
+-                            .instance
+-                            .string_to_path(P::profile_path())
+-                            .unwrap(),
++                if let Some(error) = conv.error() { self.error = Some(error); return; }
++                let profile = match self.openxr.instance.string_to_path(P::profile_path()) {
++                    Ok(profile) => profile,
++                    Err(error) => { self.error = Some(error); return; }
++                };
++                if let Err(error) = self.openxr.instance.suggest_interaction_profile_bindings(
++                        profile,
+                         &bindings
+                             .into_iter(
+                                 &self.legacy.actions,
+                                 self.input_data.pose_data.get().unwrap(),
+                             )
+                             .collect::<Vec<_>>(),
+-                    )
+-                    .unwrap();
++                    ) { self.error = Some(error); }
+             }
+         }
+ 
+@@ -92,18 +96,19 @@ impl<C: openxr_data::Compositor> Input<C> {
+ 
+         session
+             .attach_action_sets(&[&legacy.set, pose_set])
+-            .unwrap();
++            ?;
+         session
+             .sync_actions(&[
+                 xr::ActiveActionSet::new(&legacy.set),
+                 xr::ActiveActionSet::new(pose_set),
+             ])
+-            .unwrap();
++            ?;
+ 
+         input_data
+             .actions
+             .set(LoadedActions::Legacy(legacy))
+-            .unwrap_or_else(|_| panic!("Actions unexpectedly set up"));
++            .map_err(|_| xr::sys::Result::ERROR_RUNTIME_FAILURE)?;
++        Ok(())
+     }
+ 
+     pub fn legacy_haptic(
+@@ -388,41 +393,41 @@ pub(super) struct LegacyActionData {
+ }
+ 
+ impl LegacyActionData {
+-    pub fn new(instance: &xr::Instance, left_hand: xr::Path, right_hand: xr::Path) -> Self {
++    pub fn new(instance: &xr::Instance, left_hand: xr::Path, right_hand: xr::Path) -> xr::Result<Self> {
+         debug!("creating legacy actions");
+         let leftright = [left_hand, right_hand];
+ 
+         let set = instance
+             .create_action_set("xrizer-legacy-set", "XRizer Legacy Set", 0)
+-            .unwrap();
++            ?;
+ 
+         let actions = LegacyActions {
+             trigger_click: set
+                 .create_action("trigger-click", "Trigger Click", &leftright)
+-                .unwrap(),
+-            trigger: set.create_action("trigger", "Trigger", &leftright).unwrap(),
+-            squeeze: set.create_action("squeeze", "Squeeze", &leftright).unwrap(),
++                ?,
++            trigger: set.create_action("trigger", "Trigger", &leftright)?,
++            squeeze: set.create_action("squeeze", "Squeeze", &leftright)?,
+             app_menu: set
+                 .create_action("app-menu", "Application Menu", &leftright)
+-                .unwrap(),
+-            a: set.create_action("a", "A Button", &leftright).unwrap(),
++                ?,
++            a: set.create_action("a", "A Button", &leftright)?,
+             squeeze_click: set
+                 .create_action("grip-click", "Grip Click", &leftright)
+-                .unwrap(),
++                ?,
+             main_xy: set
+                 .create_action("main-joystick", "Main Joystick/Trackpad", &leftright)
+-                .unwrap(),
++                ?,
+             main_xy_click: set
+                 .create_action("main-joystick-click", "Main Joystick Click", &leftright)
+-                .unwrap(),
++                ?,
+             main_xy_touch: set
+                 .create_action("main-joystick-touch", "Main Joystick Touch", &leftright)
+-                .unwrap(),
+-            haptic: set.create_action("haptic", "Haptic", &leftright).unwrap(),
++                ?,
++            haptic: set.create_action("haptic", "Haptic", &leftright)?,
+             extra: Actions,
+         };
+ 
+-        Self { set, actions }
++        Ok(Self { set, actions })
+     }
+ }
+ 
+diff --git a/src/input/profiles.rs b/src/input/profiles.rs
+index d929080..4884d9f 100644
+--- a/src/input/profiles.rs
++++ b/src/input/profiles.rs
+@@ -100,6 +100,7 @@ pub fn run_for_all_profiles(runner: &mut impl RunWithProfile) {
+ 
+ pub struct InputToXrPath<'a, P: InteractionProfile> {
+     instance: &'a xr::Instance,
++    error: Option<std::cell::Cell<Option<xr::sys::Result>>>,
+     _marker: std::marker::PhantomData<P>,
+ }
+ 
+@@ -108,15 +109,31 @@ impl<'a, P: InteractionProfile> InputToXrPath<'a, P> {
+     pub fn new(instance: &'a xr::Instance) -> InputToXrPath<'a, P> {
+         Self {
+             instance,
++            error: None,
+             _marker: Default::default(),
+         }
+     }
++    pub fn new_fallible(instance: &'a xr::Instance) -> InputToXrPath<'a, P> {
++        Self { instance, error: Some(Default::default()), _marker: Default::default() }
++    }
++    pub fn error(&self) -> Option<xr::sys::Result> {
++        self.error.as_ref().and_then(|error| error.get())
++    }
++    fn path(&self, name: &str) -> xr::Path {
++        match self.instance.string_to_path(name) {
++            Ok(path) => path,
++            Err(error) => match &self.error {
++                Some(slot) => { if slot.get().is_none() { slot.set(Some(error)); } xr::Path::NULL }
++                None => panic!("Failed to intern input path {name}: {error}"),
++            },
++        }
++    }
+     pub fn into<T, M>(&self) -> Vec<xr::Path>
+     where
+         T: InputPath,
+         P::LegalPaths: ContainsPath<T, M>,
+     {
+-        vec![self.instance.string_to_path(&T::DYN.to_string()).unwrap()]
++        vec![self.path(&T::DYN.to_string())]
+     }
+ 
+     pub fn leftright<Subpath, Component, M1, M2>(&self) -> Vec<xr::Path>
+@@ -127,34 +144,22 @@ impl<'a, P: InteractionProfile> InputToXrPath<'a, P> {
+         P::LegalPaths: ContainsPath<Right<Subpath, Component>, M2>,
+     {
+         vec![
+-            self.instance
+-                .string_to_path(&Left::<Subpath, Component>::DYN.to_string())
+-                .unwrap(),
+-            self.instance
+-                .string_to_path(&Right::<Subpath, Component>::DYN.to_string())
+-                .unwrap(),
++            self.path(&Left::<Subpath, Component>::DYN.to_string()),
++            self.path(&Right::<Subpath, Component>::DYN.to_string()),
+         ]
+     }
+ 
+     pub fn haptics(&self) -> Vec<xr::Path> {
+         vec![
+-            self.instance
+-                .string_to_path("/user/hand/left/output/haptic")
+-                .unwrap(),
+-            self.instance
+-                .string_to_path("/user/hand/right/output/haptic")
+-                .unwrap(),
++            self.path("/user/hand/left/output/haptic"),
++            self.path("/user/hand/right/output/haptic"),
+         ]
+     }
+ 
+     pub fn pose(&self) -> Vec<xr::Path> {
+         vec![
+-            self.instance
+-                .string_to_path("/user/hand/left/input/grip/pose")
+-                .unwrap(),
+-            self.instance
+-                .string_to_path("/user/hand/right/input/grip/pose")
+-                .unwrap(),
++            self.path("/user/hand/left/input/grip/pose"),
++            self.path("/user/hand/right/input/grip/pose"),
+         ]
+     }
+ }
+diff --git a/src/input.rs b/src/input.rs
+index 77ab6ed..94702c9 100644
+--- a/src/input.rs
++++ b/src/input.rs
+@@ -100,24 +100,28 @@ impl<T> Drop for WriteOnDrop<T> {
+ 
+ impl<C: openxr_data::Compositor> Input<C> {
+     pub fn new(openxr: Arc<OpenXrData<C>>) -> Self {
++        Self::try_new(openxr).expect("Failed to initialize OpenXR input")
++    }
++
++    pub fn try_new(openxr: Arc<OpenXrData<C>>) -> xr::Result<Self> {
+         let mut map = SlotMap::with_key();
+         let left_hand_key = map.insert(c"/user/hand/left".into());
+         let right_hand_key = map.insert(c"/user/hand/right".into());
+-        let subaction_paths = SubactionPaths::new(&openxr.instance);
+-        let pose_data = PoseData::new(
++        let subaction_paths = SubactionPaths::try_new(&openxr.instance)?;
++        let pose_data = PoseData::try_new(
+             &openxr.instance,
+             subaction_paths.left,
+             subaction_paths.right,
+-        );
++        )?;
+         openxr
+             .session_data
+             .get()
+             .input_data
+             .pose_data
+             .set(pose_data)
+-            .unwrap_or_else(|_| panic!("PoseData already setup"));
++            .map_err(|_| xr::sys::Result::ERROR_RUNTIME_FAILURE)?;
+ 
+-        Self {
++        Ok(Self {
+             openxr,
+             vtables: Default::default(),
+             input_source_map: RwLock::new(map),
+@@ -135,7 +139,7 @@ impl<C: openxr_data::Compositor> Input<C> {
+             subaction_paths,
+             events: Mutex::default(),
+             loading_actions: false.into(),
+-        }
++        })
+     }
+ 
+     fn get_subaction_path(&self, hand: Hand) -> xr::Path {
+@@ -1205,7 +1209,10 @@ impl<C: openxr_data::Compositor> vr::IVRInput011_Interface for Input<C> {
+         let mut data = self.openxr.session_data.get();
+         if data.input_data.get_legacy_actions().is_some() {
+             drop(data);
+-            self.openxr.restart_session();
++            if !self.openxr.restart_session() {
++                self.loading_actions.store(false, Ordering::Relaxed);
++                return vr::EVRInputError::NoData;
++            }
+             data = self.openxr.session_data.get();
+         }
+ 
+@@ -1460,7 +1467,7 @@ impl<C: openxr_data::Compositor> Input<C> {
+             .unwrap();
+     }
+ 
+-    pub fn frame_start_update(&self) {
++    pub fn frame_start_update(&self) -> xr::Result<()> {
+         tracy_span!();
+         let data = self.openxr.session_data.get();
+         let devices = data.input_data.devices.read().unwrap();
+@@ -1485,9 +1492,9 @@ impl<C: openxr_data::Compositor> Input<C> {
+                 debug!("no controllers connected - syncing info set");
+                 data.session
+                     .sync_actions(&[xr::ActiveActionSet::new(&loaded.info_set)])
+-                    .unwrap();
++                    ?;
+             }
+-            return;
++            return Ok(());
+         }
+ 
+         match input_data.get_legacy_actions() {
+@@ -1497,13 +1504,13 @@ impl<C: openxr_data::Compositor> Input<C> {
+                         xr::ActiveActionSet::new(&actions.set),
+                         xr::ActiveActionSet::new(&input_data.pose_data.get().unwrap().set),
+                     ])
+-                    .unwrap();
++                    ?;
+ 
+                 self.legacy_state.on_action_sync();
+             }
+             None => {
+                 if self.loading_actions.load(Ordering::Relaxed) {
+-                    return;
++                    return Ok(());
+                 }
+ 
+                 // If we haven't created our legacy actions yet but we're getting our per frame
+@@ -1523,11 +1530,12 @@ impl<C: openxr_data::Compositor> Input<C> {
+                     debug!(
+                         "Couldn't set up legacy actions because we're not in the real session yet."
+                     );
+-                    return;
++                    return Ok(());
+                 }
+-                self.setup_legacy_actions();
++                self.setup_legacy_actions()?;
+             }
+         }
++        Ok(())
+     }
+ 
+     pub fn post_session_restart(&self, data: &SessionData) {
+@@ -1678,13 +1686,16 @@ struct PoseData {
+ 
+ impl PoseData {
+     fn new(instance: &xr::Instance, left_path: xr::Path, right_path: xr::Path) -> Self {
++        Self::try_new(instance, left_path, right_path).expect("Failed to initialize pose action")
++    }
++    fn try_new(instance: &xr::Instance, left_path: xr::Path, right_path: xr::Path) -> xr::Result<Self> {
+         let set = instance
+             .create_action_set("xrizer-pose-data", "xrizer pose data", 0)
+-            .unwrap();
++            ?;
+         let grip = set
+             .create_action("grip-pose", "Grip Pose", &[left_path, right_path])
+-            .unwrap();
+-        Self {
++            ?;
++        Ok(Self {
+             set,
+             grip,
+             left_space: HandSpace {
+@@ -1697,7 +1708,7 @@ impl PoseData {
+                 hand_path: right_path,
+                 raw: RwLock::default(),
+             },
+-        }
++        })
+     }
+     fn reset_spaces(&self) {
+         self.left_space.reset_raw();
+diff --git a/src/lib.rs b/src/lib.rs
+index 663f147..a6cc8ee 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -5,6 +5,12 @@ mod chaperone;
+ mod clientcore;
+ mod compositor;
+ mod graphics_backends;
++#[cfg(target_vendor = "apple")]
++mod apple_provider;
++#[cfg(target_vendor = "apple")]
++mod metal_graphics;
++#[cfg(target_vendor = "apple")]
++mod metal_host_bridge;
+ mod input;
+ mod misc_unknown;
+ mod openxr_data;
+@@ -15,7 +21,7 @@ mod screenshots;
+ mod settings;
+ mod system;
+ 
+-#[cfg(not(test))]
++#[cfg(all(not(test), not(target_vendor = "apple")))]
+ mod error_dialog;
+ 
+ use clientcore::ClientCore;
+@@ -156,6 +162,7 @@ fn init_logging() {
+                 log::error!("{info}");
+                 let backtrace = std::backtrace::Backtrace::force_capture();
+                 log::error!("Backtrace: \n{backtrace}");
++                #[cfg(not(target_vendor = "apple"))]
+                 error_dialog::dialog(format!("{info}"), backtrace);
+                 std::process::abort();
+             }));
+diff --git a/src/metal_graphics.rs b/src/metal_graphics.rs
+new file mode 100644
+index 0000000..62a9c92
+--- /dev/null
++++ b/src/metal_graphics.rs
+@@ -0,0 +1,139 @@
++//! OpenXR Metal graphics binding. The provider owns the device, queue and images;
++//! this module neither retains them nor makes GPU work complete.
++use std::{ffi::c_void, ptr};
++use openxr::{self as xr, sys};
++use sys::Handle as _;
++
++pub enum Metal {}
++
++#[derive(Copy, Clone)]
++pub struct SessionCreateInfo {
++    pub command_queue: *mut c_void,
++}
++// The native host retains the queue for process lifetime and serializes access.
++unsafe impl Send for SessionCreateInfo {}
++unsafe impl Sync for SessionCreateInfo {}
++
++fn result(value: sys::Result) -> xr::Result<()> {
++    if value.into_raw() < 0 { Err(value) } else { Ok(()) }
++}
++
++unsafe fn requirements_raw(
++    fp: sys::pfn::GetMetalGraphicsRequirementsKHR,
++    instance: sys::Instance,
++    system: sys::SystemId,
++) -> xr::Result<*mut c_void> {
++    let mut out = sys::GraphicsRequirementsMetalKHR::out(ptr::null_mut());
++    result(unsafe { fp(instance, system, out.as_mut_ptr()) })?;
++    Ok(unsafe { out.assume_init() }.metal_device)
++}
++
++unsafe fn create_session_raw(
++    fp: sys::pfn::CreateSession,
++    instance: sys::Instance,
++    system: sys::SystemId,
++    queue: *mut c_void,
++) -> xr::Result<sys::Session> {
++    let binding = sys::GraphicsBindingMetalKHR {
++        ty: sys::GraphicsBindingMetalKHR::TYPE, next: ptr::null(), command_queue: queue,
++    };
++    let info = sys::SessionCreateInfo {
++        ty: sys::SessionCreateInfo::TYPE, next: &binding as *const _ as *const _,
++        create_flags: Default::default(), system_id: system,
++    };
++    let mut session = sys::Session::NULL;
++    result(unsafe { fp(instance, &info, &mut session) })?;
++    Ok(session)
++}
++
++unsafe fn enumerate_raw(
++    fp: sys::pfn::EnumerateSwapchainImages,
++    swapchain: sys::Swapchain,
++) -> xr::Result<Vec<*mut c_void>> {
++    let mut count = 0;
++    result(unsafe { fp(swapchain, 0, &mut count, ptr::null_mut()) })?;
++    let mut images = vec![sys::SwapchainImageMetalKHR {
++        ty: sys::SwapchainImageMetalKHR::TYPE, next: ptr::null_mut(), texture: ptr::null_mut(),
++    }; count as usize];
++    if count != 0 {
++        let capacity = count;
++        result(unsafe { fp(swapchain, capacity, &mut count, images.as_mut_ptr() as *mut _) })?;
++        if count > capacity { return Err(sys::Result::ERROR_SIZE_INSUFFICIENT); }
++        images.truncate(count as usize);
++    }
++    Ok(images.into_iter().map(|image| image.texture).collect())
++}
++
++impl xr::Graphics for Metal {
++    type Requirements = *mut c_void;
++    type SessionCreateInfo = SessionCreateInfo;
++    type Format = i64;
++    type SwapchainImage = *mut c_void;
++
++    fn raise_format(x: i64) -> i64 { x }
++    fn lower_format(x: i64) -> i64 { x }
++    fn requirements(instance: &xr::Instance, system: xr::SystemId) -> xr::Result<Self::Requirements> {
++        let ext = instance.exts().khr_metal_enable.as_ref().ok_or(sys::Result::ERROR_FUNCTION_UNSUPPORTED)?;
++        unsafe { requirements_raw(ext.get_metal_graphics_requirements, instance.as_raw(), system) }
++    }
++    unsafe fn create_session(instance: &xr::Instance, system: xr::SystemId, info: &SessionCreateInfo) -> xr::Result<sys::Session> {
++        unsafe { create_session_raw(instance.fp().create_session, instance.as_raw(), system, info.command_queue) }
++    }
++    fn enumerate_swapchain_images(swapchain: &xr::Swapchain<Self>) -> xr::Result<Vec<Self::SwapchainImage>> {
++        unsafe { enumerate_raw(swapchain.instance().fp().enumerate_swapchain_images, swapchain.as_raw()) }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use openxr::Graphics;
++
++    unsafe extern "system" fn requirements(_: sys::Instance, _: sys::SystemId, out: *mut sys::GraphicsRequirementsMetalKHR) -> sys::Result {
++        unsafe {
++            assert_eq!((*out).ty, sys::GraphicsRequirementsMetalKHR::TYPE);
++            assert!((*out).next.is_null());
++            (*out).metal_device = 0x1234usize as *mut c_void;
++        }
++        sys::Result::SUCCESS
++    }
++    unsafe extern "system" fn session(_: sys::Instance, info: *const sys::SessionCreateInfo, out: *mut sys::Session) -> sys::Result {
++        unsafe {
++            assert_eq!((*info).ty, sys::SessionCreateInfo::TYPE);
++            let binding = &*((*info).next as *const sys::GraphicsBindingMetalKHR);
++            assert_eq!(binding.ty, sys::GraphicsBindingMetalKHR::TYPE);
++            assert!(binding.next.is_null());
++            assert_eq!(binding.command_queue as usize, 0x5678);
++            *out = sys::Session::from_raw(9);
++        }
++        sys::Result::SUCCESS
++    }
++    unsafe extern "system" fn images(_: sys::Swapchain, capacity: u32, count: *mut u32, out: *mut sys::SwapchainImageBaseHeader) -> sys::Result {
++        unsafe {
++            *count = 2;
++            if capacity > 0 {
++                assert_eq!(capacity, 2);
++                let images = std::slice::from_raw_parts_mut(out as *mut sys::SwapchainImageMetalKHR, 2);
++                for (i, image) in images.iter_mut().enumerate() {
++                    assert_eq!(image.ty, sys::SwapchainImageMetalKHR::TYPE);
++                    assert!(image.next.is_null());
++                    image.texture = (0x1000 + i) as *mut c_void;
++                }
++            }
++        }
++        sys::Result::SUCCESS
++    }
++    unsafe extern "system" fn fail(_: sys::Swapchain, _: u32, _: *mut u32, _: *mut sys::SwapchainImageBaseHeader) -> sys::Result {
++        sys::Result::ERROR_RUNTIME_FAILURE
++    }
++    #[test]
++    fn dispatches_binding_and_images_and_propagates_errors() {
++        unsafe {
++            assert_eq!(requirements_raw(requirements, sys::Instance::NULL, sys::SystemId::NULL).unwrap() as usize, 0x1234);
++            assert_eq!(create_session_raw(session, sys::Instance::NULL, sys::SystemId::NULL, 0x5678usize as *mut c_void).unwrap().into_raw(), 9);
++            assert_eq!(enumerate_raw(images, sys::Swapchain::NULL).unwrap().iter().map(|p| *p as usize).collect::<Vec<_>>(), vec![0x1000, 0x1001]);
++            assert_eq!(enumerate_raw(fail, sys::Swapchain::NULL), Err(sys::Result::ERROR_RUNTIME_FAILURE));
++            assert_eq!(Metal::lower_format(Metal::raise_format(115)), 115);
++        }
++    }
++}
+diff --git a/src/metal_host_bridge.rs b/src/metal_host_bridge.rs
+new file mode 100644
+index 0000000..e5ec4bf
+--- /dev/null
++++ b/src/metal_host_bridge.rs
+@@ -0,0 +1,227 @@
++//! Fail-closed, synchronous host bridge; not yet connected to the compositor.
++use std::{ffi::c_void, mem::size_of, ptr, sync::{Mutex, OnceLock}};
++
++#[repr(C)]
++#[derive(Copy, Clone)]
++pub struct Texture {
++    pub(crate) texture: *mut c_void,
++    pub(crate) device: *mut c_void,
++    pub(crate) lease: *mut c_void,
++    pub(crate) format: i64,
++    pub(crate) width: u32,
++    pub(crate) height: u32,
++    pub(crate) sample_count: u32,
++}
++
++#[repr(C)]
++pub struct CopyRequest {
++    pub(crate) source: *const Texture,
++    pub(crate) destination: *mut c_void,
++    pub(crate) eye: u32,
++    pub(crate) x: u32,
++    pub(crate) y: u32,
++    pub(crate) width: u32,
++    pub(crate) height: u32,
++    pub(crate) color_space: u32,
++}
++
++#[repr(C)]
++#[derive(Copy, Clone)]
++pub struct Host {
++    pub(crate) abi_version: u32,
++    pub(crate) struct_size: u32,
++    pub(crate) context: *mut c_void,
++    pub(crate) device: *mut c_void,
++    pub(crate) command_queue: *mut c_void,
++    pub(crate) acquire: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *mut Texture) -> i32>,
++    pub(crate) copy_complete: Option<unsafe extern "C" fn(*mut c_void, *const CopyRequest) -> i32>,
++    pub(crate) release: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
++}
++
++// The callback context must outlive the process. The mutex serializes host
++// access, as required by the C contract; callbacks may not re-enter xrizer.
++unsafe impl Send for Host {}
++static HOST: OnceLock<Mutex<Host>> = OnceLock::new();
++
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn xrizer_configure_metal_host(host: *const Host) -> i32 {
++    if host.is_null() { return -1; }
++    // Only the fixed two-word ABI header may be read before checking size.
++    // Older callers need not have allocated the remainder of Host.
++    let header = host.cast::<u32>();
++    let version = unsafe { header.read_unaligned() };
++    let struct_size = unsafe { header.add(1).read_unaligned() };
++    if version != 1 || (struct_size as usize) < size_of::<Host>() { return -1; }
++    let value = unsafe { *host };
++    if unsafe { Bridge::new(&value) }.is_err() { return -1; }
++    if HOST.set(Mutex::new(value)).is_err() { return -1; }
++    0
++}
++
++pub fn with_host<T>(f: impl FnOnce(&Host) -> T) -> Option<T> {
++    let host = HOST.get()?.lock().ok()?;
++    Some(f(&host))
++}
++
++#[derive(Copy, Clone, Debug)]
++pub struct TextureInfo { pub format: i64, pub width: u32, pub height: u32 }
++
++// Bounds arrive as f32. Accept integer pixel edges within their input rounding
++// error, but reject fractional edges; do not silently crop a different pixel.
++pub(crate) fn pixel_coordinate(v: f32, size: u32) -> Option<u32> {
++    if !v.is_finite() || !(0.0..=1.0).contains(&v) { return None; }
++    let value = v as f64 * size as f64;
++    let rounded = value.round();
++    let tolerance = (size as f64 * f32::EPSILON as f64).clamp(1e-6, 0.25);
++    ((value - rounded).abs() <= tolerance && rounded <= u32::MAX as f64).then_some(rounded as u32)
++}
++
++#[derive(Debug, PartialEq, Eq)]
++pub enum Error { InvalidHost, InvalidTexture, Unsupported, InvalidBounds, CopyFailed }
++
++pub struct Bridge<'a> { host: &'a Host }
++struct Lease<'a> { host: &'a Host, texture: Texture }
++impl Drop for Lease<'_> {
++    fn drop(&mut self) {
++        // Successful acquire promises a non-null lease and a valid release callback.
++        unsafe { (self.host.release.unwrap())(self.host.context, self.texture.lease) }
++    }
++}
++
++impl<'a> Bridge<'a> {
++    /// The host and callbacks must remain valid for 'a, including any active GPU work.
++    pub unsafe fn new(host: &'a Host) -> Result<Self, Error> {
++        if host.abi_version != 1 || (host.struct_size as usize) < size_of::<Host>() ||
++            host.device.is_null() || host.command_queue.is_null() || host.acquire.is_none() ||
++            host.copy_complete.is_none() || host.release.is_none() {
++            return Err(Error::InvalidHost);
++        }
++        Ok(Self { host })
++    }
++
++    fn acquire(&self, handle: *mut c_void) -> Result<Lease<'_>, Error> {
++        if handle.is_null() { return Err(Error::InvalidTexture); }
++        let mut texture = Texture { texture: ptr::null_mut(), device: ptr::null_mut(), lease: ptr::null_mut(), format: 0, width: 0, height: 0, sample_count: 0 };
++        let status = unsafe { (self.host.acquire.unwrap())(self.host.context, handle, &mut texture) };
++        if status != 0 { return Err(Error::InvalidTexture); }
++        if texture.lease.is_null() { return Err(Error::InvalidTexture); }
++        let lease = Lease { host: self.host, texture };
++        if texture.texture.is_null() || texture.device != self.host.device || texture.width == 0 || texture.height == 0 {
++            return Err(Error::InvalidTexture);
++        }
++        if texture.sample_count != 1 { return Err(Error::Unsupported); }
++        Ok(lease)
++    }
++
++    pub fn queue(&self) -> *mut c_void { self.host.command_queue }
++
++    pub fn describe(&self, handle: *mut c_void) -> Result<TextureInfo, Error> {
++        let lease = self.acquire(handle)?;
++        Ok(TextureInfo { format: lease.texture.format, width: lease.texture.width, height: lease.texture.height })
++    }
++
++    /// Bounds must describe an unflipped integral pixel rectangle. The host
++    /// verifies format, destination layer/device, colorspace and GPU completion.
++    pub fn copy(&self, handle: *mut c_void, destination: *mut c_void, eye: u32, color_space: u32, bounds: [f32; 4], expected: Option<TextureInfo>) -> Result<(u32, u32), Error> {
++        if destination.is_null() || eye > 1 { return Err(Error::InvalidTexture); }
++        if color_space > 2 { return Err(Error::Unsupported); }
++        let [u0, v0, u1, v1] = bounds;
++        if !bounds.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)) || u0 >= u1 || v0 >= v1 {
++            return Err(Error::InvalidBounds);
++        }
++        let lease = self.acquire(handle)?;
++        let [x0, y0, x1, y1] = [pixel_coordinate(u0, lease.texture.width), pixel_coordinate(v0, lease.texture.height), pixel_coordinate(u1, lease.texture.width), pixel_coordinate(v1, lease.texture.height)];
++        let (x, y, right, bottom) = match (x0, y0, x1, y1) {
++            (Some(x), Some(y), Some(right), Some(bottom)) if right > x && bottom > y => (x, y, right, bottom),
++            _ => return Err(Error::InvalidBounds),
++        };
++        if let Some(info) = expected {
++            if lease.texture.format != info.format || lease.texture.width != info.width || lease.texture.height != info.height {
++                return Err(Error::InvalidTexture);
++            }
++        }
++        let request = CopyRequest { source: &lease.texture, destination, eye, x, y, width: right - x, height: bottom - y, color_space };
++        if unsafe { (self.host.copy_complete.unwrap())(self.host.context, &request) } != 0 { return Err(Error::CopyFailed); }
++        Ok((request.width, request.height))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::mem::{offset_of, size_of};
++
++    #[derive(Default)]
++    struct State { acquired: u32, released: u32, copied: u32, mode: u32 }
++    fn pointer(n: usize) -> *mut c_void { n as *mut c_void }
++    unsafe extern "C" fn acquire(context: *mut c_void, handle: *mut c_void, out: *mut Texture) -> i32 {
++        let state = unsafe { &mut *(context as *mut State) };
++        state.acquired += 1;
++        if handle != pointer(10) { return -1; }
++        unsafe { *out = Texture { texture: if state.mode == 1 { ptr::null_mut() } else { pointer(11) }, device: if state.mode == 2 { pointer(99) } else { pointer(12) }, lease: pointer(13), format: 80, width: 64, height: 32, sample_count: if state.mode == 3 { 4 } else { 1 } }; }
++        0
++    }
++    unsafe extern "C" fn copy(context: *mut c_void, request: *const CopyRequest) -> i32 {
++        let state = unsafe { &mut *(context as *mut State) };
++        state.copied += 1;
++        let request = unsafe { &*request };
++        assert_eq!((request.eye, request.x, request.y, request.width, request.height, request.color_space), (1, 16, 0, 32, 32, 1));
++        assert_eq!(request.destination, pointer(14));
++        assert_eq!(unsafe { (*request.source).texture }, pointer(11));
++        if state.mode == 4 { -1 } else { 0 }
++    }
++    unsafe extern "C" fn release(context: *mut c_void, lease: *mut c_void) {
++        assert_eq!(lease, pointer(13));
++        unsafe { (*(context as *mut State)).released += 1; }
++    }
++    fn host(state: &mut State) -> Host {
++        Host { abi_version: 1, struct_size: size_of::<Host>() as u32, context: state as *mut _ as *mut _, device: pointer(12), command_queue: pointer(15), acquire: Some(acquire), copy_complete: Some(copy), release: Some(release) }
++    }
++    #[test]
++    fn pixel_edges_tolerate_f32_rounding_without_cropping_fractional_pixels() {
++        assert_eq!(pixel_coordinate(0.1, 1000), Some(100));
++        assert_eq!(pixel_coordinate(0.25, 64), Some(16));
++        assert_eq!(pixel_coordinate(0.01, 64), None);
++        assert_eq!(pixel_coordinate(f32::NAN, 64), None);
++    }
++    #[test]
++    fn host_layout_and_configuration() {
++        let short_header = [1u32, 8];
++        assert_eq!(unsafe { xrizer_configure_metal_host(short_header.as_ptr().cast()) }, -1);
++        assert_eq!((size_of::<Texture>(), offset_of!(Texture, format), offset_of!(Texture, width)), (48, 24, 32));
++        assert_eq!((size_of::<CopyRequest>(), offset_of!(CopyRequest, eye), size_of::<Host>()), (40, 16, 56));
++        let mut state = State::default();
++        let mut config = host(&mut state);
++        config.acquire = None;
++        assert!(matches!(unsafe { Bridge::new(&config) }, Err(Error::InvalidHost)));
++        config.acquire = Some(acquire);
++        config.struct_size = 1;
++        assert!(matches!(unsafe { Bridge::new(&config) }, Err(Error::InvalidHost)));
++        config.struct_size = size_of::<Host>() as u32;
++        config.abi_version = 2;
++        assert!(matches!(unsafe { Bridge::new(&config) }, Err(Error::InvalidHost)));
++    }
++    #[test]
++    fn copy_validates_and_releases_every_acquired_lease() {
++        let mut state = State::default();
++        let config = host(&mut state);
++        let bridge = unsafe { Bridge::new(&config).unwrap() };
++        let good = [0.25, 0.0, 0.75, 1.0];
++        let call = |h, c, b| bridge.copy(h, pointer(14), 1, c, b, None);
++        assert_eq!(bridge.copy(pointer(10), pointer(14), 1, 1, good, Some(TextureInfo { format: 81, width: 64, height: 32 })), Err(Error::InvalidTexture));
++        assert_eq!(bridge.copy(pointer(10), pointer(14), 1, 1, good, Some(TextureInfo { format: 80, width: 128, height: 32 })), Err(Error::InvalidTexture));
++        assert_eq!(call(ptr::null_mut(), 1, good), Err(Error::InvalidTexture));
++        assert_eq!(call(pointer(9), 1, good), Err(Error::InvalidTexture));
++        assert_eq!(call(pointer(10), 3, good), Err(Error::Unsupported));
++        assert_eq!(call(pointer(10), 1, [f32::NAN, 0.0, 1.0, 1.0]), Err(Error::InvalidBounds));
++        assert_eq!(call(pointer(10), 1, [1.0, 0.0, 0.0, 1.0]), Err(Error::InvalidBounds));
++        assert_eq!(call(pointer(10), 1, [0.01, 0.0, 1.0, 1.0]), Err(Error::InvalidBounds));
++        assert_eq!(call(pointer(10), 1, good), Ok((32, 32)));
++        assert_eq!((state.acquired, state.released, state.copied), (5, 4, 1));
++        for (mode, expected) in [(1, Error::InvalidTexture), (2, Error::InvalidTexture), (3, Error::Unsupported), (4, Error::CopyFailed)] {
++            state.mode = mode;
++            assert_eq!(call(pointer(10), 1, good), Err(expected));
++        }
++        assert_eq!((state.acquired, state.released, state.copied), (9, 8, 2));
++    }
++}
+diff --git a/src/openxr_data.rs b/src/openxr_data.rs
+index e3e9eff..cb49192 100644
+--- a/src/openxr_data.rs
++++ b/src/openxr_data.rs
+@@ -5,6 +5,7 @@ use crate::{
+ use derive_more::Deref;
+ use glam::f32::{Quat, Vec3};
+ use log::{info, warn};
++use log::error;
+ use openvr as vr;
+ use openxr as xr;
+ use std::mem::ManuallyDrop;
+@@ -41,8 +42,12 @@ pub struct OpenXrData<C: Compositor> {
+     pub system_id: xr::SystemId,
+     pub session_data: SessionReadGuard,
+     pub display_time: AtomicXrTime,
++    #[cfg(target_vendor = "apple")]
++    pub frame_observed: std::sync::atomic::AtomicBool,
+     pub display_period_nanos: AtomicI64,
+     pub enabled_extensions: xr::ExtensionSet,
++    #[cfg(target_vendor = "apple")]
++    initial_metal_frame: std::sync::Mutex<Option<(xr::FrameWaiter, FrameStream)>>,
+ 
+     /// should only be externally accessed for testing
+     pub(crate) input: Injected<crate::input::Input<C>>,
+@@ -52,7 +57,11 @@ pub struct OpenXrData<C: Compositor> {
+ impl<C: Compositor> Drop for OpenXrData<C> {
+     fn drop(&mut self) {
+         let mut data = unsafe { ManuallyDrop::take(&mut *self.session_data.0.get_mut().unwrap()) };
+-        self.end_session(&mut data);
++        if !self.end_session(&mut data) {
++            // The host has not acknowledged a safe drain. Keep all session,
++            // space and graphics references alive rather than freeing them.
++            std::mem::forget(data);
++        }
+     }
+ }
+ 
+@@ -60,7 +69,10 @@ impl<C: Compositor> Drop for OpenXrData<C> {
+ #[allow(dead_code)] // Results aren't used, but they're printed
+ #[allow(clippy::enum_variant_names)]
+ pub enum InitError {
++    #[cfg(target_vendor = "apple")]
++    AppleBackendUnavailable,
+     EnumeratingExtensionsFailed(xr::sys::Result),
++    RequiredViewConfiguration(xr::sys::Result),
+     InstanceCreationFailed(xr::sys::Result),
+     SystemCreationFailed(xr::sys::Result),
+     SessionCreationFailed(SessionCreationError),
+@@ -106,25 +118,41 @@ fn make_version() -> u32 {
+ }
+ 
+ impl<C: Compositor> OpenXrData<C> {
++    #[cfg(all(target_vendor = "apple", not(feature = "owned-apple-test")))]
++    pub fn new(_injector: &Injector) -> Result<Self, InitError> {
++        Err(InitError::AppleBackendUnavailable)
++    }
++
++    #[cfg(any(not(target_vendor = "apple"), feature = "owned-apple-test"))]
+     pub fn new(injector: &Injector) -> Result<Self, InitError> {
+-        #[cfg(all(not(test), feature = "static-openxr"))]
++        #[cfg(all(not(target_vendor = "apple"), not(test), feature = "static-openxr"))]
+         let entry = xr::Entry::linked();
+ 
+-        #[cfg(all(not(test), not(feature = "static-openxr")))]
++        #[cfg(all(not(target_vendor = "apple"), not(test), not(feature = "static-openxr")))]
+         let entry = unsafe { xr::Entry::load() }
+             .expect("Failed to load OpenXR loader — is libopenxr-loader installed?");
+ 
+-        #[cfg(test)]
++        #[cfg(all(not(target_vendor = "apple"), test))]
+         let entry =
+             unsafe { xr::Entry::from_get_instance_proc_addr(fakexr::get_instance_proc_addr) }
+                 .unwrap();
+ 
++        #[cfg(target_vendor = "apple")]
++        let entry = crate::apple_provider::entry().map_err(|_| InitError::AppleBackendUnavailable)?;
++
+         let supported_exts = entry
+             .enumerate_extensions()
+             .map_err(InitError::EnumeratingExtensionsFailed)?;
+         let mut exts = xr::ExtensionSet::default();
+-        exts.khr_vulkan_enable = supported_exts.khr_vulkan_enable;
+-        exts.khr_opengl_enable = supported_exts.khr_opengl_enable;
++        #[cfg(not(target_vendor = "apple"))]
++        { exts.khr_vulkan_enable = supported_exts.khr_vulkan_enable; exts.khr_opengl_enable = supported_exts.khr_opengl_enable; }
++        #[cfg(target_vendor = "apple")]
++        {
++            if !supported_exts.khr_metal_enable || crate::graphics_backends::MetalData::new().is_none() {
++                return Err(InitError::AppleBackendUnavailable);
++            }
++            exts.khr_metal_enable = true;
++        }
+         exts.khr_convert_timespec_time = supported_exts.khr_convert_timespec_time;
+         exts.ext_hand_tracking = supported_exts.ext_hand_tracking;
+         exts.khr_visibility_mask = supported_exts.khr_visibility_mask;
+@@ -166,15 +194,28 @@ impl<C: Compositor> OpenXrData<C> {
+             .system(xr::FormFactor::HEAD_MOUNTED_DISPLAY)
+             .map_err(InitError::SystemCreationFailed)?;
+ 
+-        let session_data = SessionReadGuard(RwLock::new(ManuallyDrop::new(
+-            SessionData::new(
++        // Owned Apple fixture: fail before session creation when the provider
++        // cannot supply actual recommended stereo dimensions. No fabricated
++        // max-limit defaults or successful Init on a refusal-only function.
++        #[cfg(target_vendor = "apple")]
++        {
++            let views = instance.enumerate_view_configuration_views(system_id, xr::ViewConfigurationType::PRIMARY_STEREO)
++                .map_err(InitError::RequiredViewConfiguration)?;
++            if views.len() != 2 || views.iter().any(|v| v.recommended_image_rect_width == 0 || v.recommended_image_rect_height == 0) {
++                return Err(InitError::RequiredViewConfiguration(xr::sys::Result::ERROR_RUNTIME_FAILURE));
++            }
++            crate::apple_provider::static_views(&instance,system_id).map_err(InitError::RequiredViewConfiguration)?;
++        }
++
++        let (initial_session, initial_waiter, initial_stream) = SessionData::new(
+                 &instance,
+                 system_id,
+                 vr::ETrackingUniverseOrigin::Standing,
+                 None,
+-            )?
+-            .0,
+-        )));
++            )?;
++        let session_data = SessionReadGuard(RwLock::new(ManuallyDrop::new(initial_session)));
++        #[cfg(not(target_vendor = "apple"))]
++        drop((initial_waiter, initial_stream));
+ 
+         let display_time = if exts.khr_convert_timespec_time {
+             instance.now().map(|t| t.as_nanos()).unwrap_or(1i64)
+@@ -188,8 +229,12 @@ impl<C: Compositor> OpenXrData<C> {
+             system_id,
+             session_data,
+             display_time: AtomicXrTime(display_time.into()), // This will get replaced on the first WaitGetPoses
++            #[cfg(target_vendor = "apple")]
++            frame_observed: std::sync::atomic::AtomicBool::new(false),
+             display_period_nanos: 11111111.into(), // This will get replaced on the first WaitGetPoses
+             enabled_extensions: exts,
++            #[cfg(target_vendor = "apple")]
++            initial_metal_frame: std::sync::Mutex::new(Some((initial_waiter, initial_stream))),
+             input: injector.inject(),
+             compositor: injector.inject(),
+         })
+@@ -226,9 +271,22 @@ impl<C: Compositor> OpenXrData<C> {
+         state
+     }
+ 
+-    pub fn restart_session(&self) {
++    pub fn restart_session(&self) -> bool {
++        #[cfg(target_vendor = "apple")]
++        {
++            // A failed second-session creation cannot be represented safely
++            // by the current non-optional session storage. Preserve the live
++            // session until a retryable storage transition is implemented.
++            error!("OpenXR Apple session restart is unavailable");
++            false
++        }
++        #[cfg(not(target_vendor = "apple"))]
++        {
+         let mut session_guard = self.session_data.0.write().unwrap();
+-        self.end_session(&mut session_guard);
++        if !self.end_session(&mut session_guard) {
++            error!("OpenXR session restart refused: shutdown was not acknowledged");
++            return false;
++        }
+ 
+         let origin = session_guard.current_origin;
+         let comp = self
+@@ -252,6 +310,19 @@ impl<C: Compositor> OpenXrData<C> {
+         }
+ 
+         *session_guard = ManuallyDrop::new(session);
++        true
++        }
++    }
++
++    #[cfg(target_vendor = "apple")]
++    pub fn promote_initial_metal_session(&self) -> bool {
++        let mut guard = self.session_data.0.write().unwrap();
++        if !guard.temp_metal { return false; }
++        let Some(comp) = self.compositor.get() else { return false; };
++        let Some((waiter, stream)) = self.initial_metal_frame.lock().unwrap().take() else { return false; };
++        guard.temp_metal = false;
++        comp.post_session_restart(&guard, waiter, stream);
++        true
+     }
+ 
+     pub fn set_tracking_space(&self, space: vr::ETrackingUniverseOrigin) {
+@@ -347,7 +418,8 @@ impl<C: Compositor> OpenXrData<C> {
+             .unwrap_or_else(|_| get_fallback_rate())
+     }
+ 
+-    fn end_session(&self, session_data: &mut SessionData) {
++    #[cfg(not(target_vendor = "apple"))]
++    fn end_session(&self, session_data: &mut SessionData) -> bool {
+         session_data.session.request_exit().unwrap();
+         let mut state = session_data.state;
+         while state != xr::SessionState::STOPPING {
+@@ -365,6 +437,49 @@ impl<C: Compositor> OpenXrData<C> {
+                 state = s;
+             }
+         }
++        true
++    }
++
++    #[cfg(target_vendor = "apple")]
++    fn end_session(&self, session_data: &mut SessionData) -> bool {
++        if let Err(err) = session_data.session.request_exit() {
++            error!("OpenXR request exit failed: {:?}", err);
++            return false;
++        }
++        let mut buf = xr::EventDataBuffer::new();
++        // A host may asynchronously deliver events. Never spin or infer a
++        // transition: missing acknowledgment retains all session resources.
++        for desired in [xr::SessionState::STOPPING, xr::SessionState::EXITING] {
++            // STOPPING may already have been consumed by the regular event
++            // pump after the host lost its surface, before guest cleanup.
++            let mut reached = desired == xr::SessionState::STOPPING && session_data.state == desired;
++            for _ in 0..64 {
++                if reached { break; }
++                match self.instance.poll_event(&mut buf) {
++                    Ok(Some(xr::Event::SessionStateChanged(event))) if event.state() == desired => {
++                        reached = true;
++                        break;
++                    }
++                    Ok(Some(_)) => continue,
++                    Ok(None) => break,
++                    Err(err) => {
++                        error!("OpenXR shutdown event failed: {:?}", err);
++                        return false;
++                    }
++                }
++            }
++            if !reached {
++                error!("OpenXR shutdown missing {:?} acknowledgment", desired);
++                return false;
++            }
++            if desired == xr::SessionState::STOPPING {
++                if let Err(err) = session_data.session.end() {
++                    error!("OpenXR session drain failed: {:?}", err);
++                    return false;
++                }
++            }
++        }
++        true
+     }
+ }
+ 
+@@ -398,6 +513,9 @@ impl std::fmt::Display for GraphicalSession {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         match self {
+             GraphicalSession::Vulkan(_) => f.write_str("GraphicalSession::Vulkan"),
++            #[cfg(target_vendor = "apple")]
++            GraphicalSession::Metal(_) => f.write_str("GraphicalSession::Metal"),
++            #[cfg(not(target_vendor = "apple"))]
+             GraphicalSession::OpenGL(_) => f.write_str("GraphicalSession::OpenGL"),
+             #[cfg(test)]
+             GraphicalSession::Fake(_) => f.write_str("GraphicalSession::Fake"),
+@@ -449,6 +567,7 @@ pub struct SessionData {
+     /// \- structs are dropped in declaration order, and if we drop our temporary Vulkan data
+     /// before the session, the runtime will likely be very unhappy.
+     temp_vulkan: Option<VulkanData>,
++    temp_metal: bool,
+ }
+ 
+ #[derive(Debug)]
+@@ -468,18 +587,28 @@ impl SessionData {
+         create_info: Option<&SessionCreateInfo>,
+     ) -> Result<(Self, xr::FrameWaiter, FrameStream), SessionCreationError> {
+         let info;
+-        let (temp_vulkan, info) = if let Some(info) = create_info {
++        let (temp_vulkan, temp_metal, info) = if let Some(info) = create_info {
+             if let SessionCreateInfo::Vulkan(info) = info {
+                 // Monado seems to (incorrectly) give validation errors unless we call this.
+                 let pd =
+                     unsafe { instance.vulkan_graphics_device(system_id, info.instance) }.unwrap();
+                 assert_eq!(pd, info.physical_device);
+             }
+-            (None, info)
++            (None, false, info)
+         } else {
+-            let vk = VulkanData::new_temporary(instance, system_id);
+-            info = SessionCreateInfo::from_info::<xr::Vulkan>(vk.session_create_info());
+-            (Some(vk), &info)
++            #[cfg(not(target_vendor = "apple"))]
++            {
++                let vk = VulkanData::new_temporary(instance, system_id);
++                info = SessionCreateInfo::from_info::<xr::Vulkan>(vk.session_create_info());
++                (Some(vk), false, &info)
++            }
++            #[cfg(target_vendor = "apple")]
++            {
++                let metal = crate::graphics_backends::MetalData::new()
++                    .ok_or(SessionCreationError::SessionCreationFailed(xr::sys::Result::ERROR_RUNTIME_UNAVAILABLE))?;
++                info = SessionCreateInfo::from_info::<crate::metal_graphics::Metal>(metal.session_create_info());
++                (None, true, &info)
++            }
+         };
+ 
+         #[macros::any_graphics(SessionCreateInfo)]
+@@ -501,24 +630,13 @@ impl SessionData {
+                 "Creating OpenXR session with graphics API {}",
+                 std::any::type_name::<G>()
+             );
+-            // required to call
+-            let _ = instance.graphics_requirements::<G>(system_id).unwrap();
+-
+-            unsafe { instance.create_session(system_id, &info.0) }.map(|(session, w, s)| {
+-                let swapchain_formats = session
+-                    .enumerate_swapchain_formats()
+-                    .expect("Couldn't enumerate session swapchain formats!");
+-                (
+-                    session.clone().into_any_graphics(),
+-                    Session {
+-                        session,
+-                        swapchain_formats,
+-                    }
+-                    .into(),
+-                    w,
+-                    s.into(),
+-                )
+-            })
++            // Propagate provider failures; a missing graphics capability is
++            // not a valid session and must not panic across the native ABI.
++            let _ = instance.graphics_requirements::<G>(system_id)?;
++            let (session, w, s) = unsafe { instance.create_session(system_id, &info.0) }?;
++            let swapchain_formats = session.enumerate_swapchain_formats()?;
++            if swapchain_formats.is_empty() { return Err(xr::sys::Result::ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED); }
++            Ok((session.clone().into_any_graphics(), Session { session, swapchain_formats }.into(), w, s.into()))
+         }
+ 
+         let (session, session_graphics, waiter, stream) = info
+@@ -526,28 +644,31 @@ impl SessionData {
+             .map_err(SessionCreationError::SessionCreationFailed)?;
+ 
+         info!("New session created!");
+-        let view_space = session
+-            .create_reference_space(xr::ReferenceSpaceType::VIEW, xr::Posef::IDENTITY)
+-            .unwrap();
+-        let [local_space_reference, local_space_adjusted] = std::array::from_fn(|_| {
+-            session
+-                .create_reference_space(xr::ReferenceSpaceType::LOCAL, xr::Posef::IDENTITY)
+-                .unwrap()
+-        });
+-        let [stage_space_reference, stage_space_adjusted] = std::array::from_fn(|_| {
+-            session
+-                .create_reference_space(xr::ReferenceSpaceType::STAGE, xr::Posef::IDENTITY)
+-                .unwrap()
+-        });
++        let space = |kind| session.create_reference_space(kind, xr::Posef::IDENTITY)
++            .map_err(SessionCreationError::SessionCreationFailed);
++        let view_space = space(xr::ReferenceSpaceType::VIEW)?;
++        let local_space_reference = space(xr::ReferenceSpaceType::LOCAL)?;
++        let local_space_adjusted = space(xr::ReferenceSpaceType::LOCAL)?;
++        let stage_space_reference = space(xr::ReferenceSpaceType::STAGE)?;
++        let stage_space_adjusted = space(xr::ReferenceSpaceType::STAGE)?;
+ 
+         let mut buf = xr::EventDataBuffer::new();
++        #[cfg(target_vendor = "apple")]
++        let mut event_budget = 64;
+         loop {
+-            if let Some(xr::Event::SessionStateChanged(state)) = instance
+-                .poll_event(&mut buf)
+-                .map_err(SessionCreationError::PollEventFailed)?
+-                && state.state() == xr::SessionState::READY
++            #[cfg(target_vendor = "apple")]
+             {
+-                break;
++                if event_budget == 0 {
++                    return Err(SessionCreationError::PollEventFailed(xr::sys::Result::ERROR_SESSION_NOT_READY));
++                }
++                event_budget -= 1;
++            }
++            let event = instance.poll_event(&mut buf).map_err(SessionCreationError::PollEventFailed)?;
++            if let Some(xr::Event::SessionStateChanged(state)) = event {
++                if state.state() == xr::SessionState::READY { break; }
++            } else {
++                #[cfg(target_vendor = "apple")]
++                return Err(SessionCreationError::PollEventFailed(xr::sys::Result::ERROR_SESSION_NOT_READY));
+             }
+         }
+ 
+@@ -563,6 +684,7 @@ impl SessionData {
+         Ok((
+             SessionData {
+                 temp_vulkan,
++                temp_metal,
+                 session,
+                 session_graphics,
+                 state: xr::SessionState::READY,
+@@ -668,7 +790,7 @@ impl SessionData {
+     /// Returns true if this session is not using a temporary graphics setup.
+     #[inline]
+     pub fn is_real_session(&self) -> bool {
+-        self.temp_vulkan.is_none()
++        self.temp_vulkan.is_none() && !self.temp_metal
+     }
+ }
+ 
+diff --git a/src/overlay.rs b/src/overlay.rs
+index 5c72a06..98c5c5a 100644
+--- a/src/overlay.rs
++++ b/src/overlay.rs
+@@ -52,6 +52,10 @@ impl OverlayMan {
+         texture: &vr::Texture_t,
+         bounds: vr::VRTextureBounds_t,
+     ) -> Result<RealSessionData<'_>, vr::EVROverlayError> {
++        #[cfg(target_vendor = "apple")]
++        if texture.eType == vr::ETextureType::DirectX {
++            return Err(vr::EVROverlayError::InvalidTexture); // Metal overlays not yet implemented
++        }
+         if !SupportedBackend::is_texture_type_supported(texture.eType) {
+             log::warn!("Unsupported texture type: {:?}", texture.eType);
+             return Err(vr::EVROverlayError::InvalidTexture);
+diff --git a/src/system.rs b/src/system.rs
+index c12c23e..7f8a993 100644
+--- a/src/system.rs
++++ b/src/system.rs
+@@ -192,6 +192,21 @@ impl System {
+         let mut views = self.views.lock().unwrap();
+         views.get_views(&session, self.openxr.display_time.get(), ty)
+     }
++
++    fn optical_views(&self) -> Option<[xr::View; 2]> {
++        #[cfg(target_vendor = "apple")]
++        if !self.openxr.frame_observed.load(std::sync::atomic::Ordering::Acquire) {
++            match crate::apple_provider::static_views(&self.openxr.instance,self.openxr.system_id) {
++                Ok(mut views) => {
++                    // Match xrizer's existing parallel-view convention.
++                    for view in &mut views { view.pose.orientation=xr::Quaternionf::IDENTITY; }
++                    return Some(views);
++                }
++                Err(error) => { warn!("Static view geometry unavailable: {error}"); return None; }
++            }
++        }
++        Some(self.get_views(xr::ReferenceSpaceType::VIEW).views)
++    }
+ }
+ 
+ impl vr::IVRSystem026_Interface for System {
+@@ -218,6 +233,10 @@ impl vr::IVRSystem026_Interface for System {
+         let [mut left, mut right, mut up, mut down] = [0.0; 4];
+         self.GetProjectionRaw(eye, &mut left, &mut right, &mut down, &mut up);
+ 
++        if !near_z.is_finite() || !far_z.is_finite() || far_z==near_z || right<=left || up<=down {
++            return Default::default();
++        }
++
+         let idx = 1.0 / (right - left);
+         let idy = 1.0 / (up - down);
+         let idz = 1.0 / (far_z - near_z);
+@@ -241,12 +260,12 @@ impl vr::IVRSystem026_Interface for System {
+         top: *mut f32,
+         bottom: *mut f32,
+     ) {
+-        let ty = self
+-            .openxr
+-            .session_data
+-            .get()
+-            .current_origin_as_reference_space();
+-        let view = self.get_views(ty).views[eye as usize];
++        let Some(views) = self.optical_views() else {
++            unsafe { if let Some(p)=left.as_mut(){*p=0.0;} if let Some(p)=right.as_mut(){*p=0.0;}
++                if let Some(p)=top.as_mut(){*p=0.0;} if let Some(p)=bottom.as_mut(){*p=0.0;} }
++            return;
++        };
++        let view = views[eye as usize];
+ 
+         // Top and bottom are flipped, for some reason
+         unsafe {
+@@ -279,7 +298,7 @@ impl vr::IVRSystem026_Interface for System {
+         false
+     }
+     fn GetEyeToHeadTransform(&self, eye: vr::EVREye) -> vr::HmdMatrix34_t {
+-        let views = self.get_views(xr::ReferenceSpaceType::VIEW).views;
++        let Some(views) = self.optical_views() else { return Default::default(); };
+         let view = views[eye as usize];
+         let view_rot = view.pose.orientation;
+ 
+@@ -332,6 +351,9 @@ impl vr::IVRSystem026_Interface for System {
+         todo!()
+     }
+     fn IsInputAvailable(&self) -> bool {
++        #[cfg(all(target_vendor = "apple", feature = "owned-apple-test"))]
++        return false;
++        #[allow(unreachable_code)]
+         true
+     }
+     fn GetControllerAxisTypeNameFromEnum(
+@@ -353,9 +375,9 @@ impl vr::IVRSystem026_Interface for System {
+         axis_id: u32,
+         duration_us: std::ffi::c_ushort,
+     ) {
+-        self.input
+-            .force(|_| Input::new(self.openxr.clone()))
+-            .legacy_haptic(device_index, axis_id, duration_us);
++        if let Ok(input) = self.input.try_force(|_| Input::try_new(self.openxr.clone())) {
++            input.legacy_haptic(device_index, axis_id, duration_us);
++        }
+     }
+     fn GetControllerStateWithPose(
+         &self,
+@@ -365,7 +387,10 @@ impl vr::IVRSystem026_Interface for System {
+         state_size: u32,
+         pose: *mut vr::TrackedDevicePose_t,
+     ) -> bool {
+-        let input = self.input.force(|_| Input::new(self.openxr.clone()));
++        if pose.is_null() { return false; }
++        let Ok(input) = self.input.try_force(|_| Input::try_new(self.openxr.clone())) else {
++            return false;
++        };
+ 
+         let Some(hand) = input.device_index_to_hand(device_index) else {
+             return false;
+@@ -373,12 +398,7 @@ impl vr::IVRSystem026_Interface for System {
+ 
+         if self.GetControllerState(device_index, state, state_size) {
+             unsafe {
+-                *pose.as_mut().unwrap() = self
+-                    .input
+-                    .get()
+-                    .unwrap()
+-                    .get_controller_pose(hand, Some(origin))
+-                    .unwrap_or_default();
++                pose.write(input.get_controller_pose(hand, Some(origin)).unwrap_or_default());
+             }
+             true
+         } else {
+@@ -391,9 +411,10 @@ impl vr::IVRSystem026_Interface for System {
+         state: *mut vr::VRControllerState_t,
+         state_size: u32,
+     ) -> bool {
+-        self.input
+-            .force(|_| Input::new(self.openxr.clone()))
+-            .get_legacy_controller_state(device_index, state, state_size)
++        let Ok(input) = self.input.try_force(|_| Input::try_new(self.openxr.clone())) else {
++            return false;
++        };
++        input.get_legacy_controller_state(device_index, state, state_size)
+     }
+     fn GetHiddenAreaMesh(
+         &self,
+@@ -524,7 +545,7 @@ impl vr::IVRSystem026_Interface for System {
+         if got_event && !pose.is_null() {
+             unsafe {
+                 let index = (&raw const (*event).trackedDeviceIndex).read();
+-                pose.write(input.get_device_pose(index, Some(origin)).unwrap());
++                pose.write(input.get_device_pose(index, Some(origin)).unwrap_or_default());
+             }
+         }
+         got_event
+@@ -710,7 +731,10 @@ impl vr::IVRSystem026_Interface for System {
+ 
+         match prop {
+             vr::ETrackedDeviceProperty::UserIpdMeters_Float => {
+-                let views = self.get_views(xr::ReferenceSpaceType::VIEW).views;
++                let Some(views) = self.optical_views() else {
++                    if let Some(error)=unsafe { error.as_mut() } { *error=vr::ETrackedPropertyError::UnknownProperty; }
++                    return 0.0;
++                };
+                 views[1].pose.position.x - views[0].pose.position.x
+             }
+             vr::ETrackedDeviceProperty::DisplayFrequency_Float => self.openxr.get_refresh_rate(),
+@@ -832,12 +856,12 @@ impl vr::IVRSystem026_Interface for System {
+         pose_array: *mut vr::TrackedDevicePose_t,
+         pose_count: u32,
+     ) {
+-        self.input
+-            .force(|_| Input::new(self.openxr.clone()))
+-            .get_poses(
+-                unsafe { std::slice::from_raw_parts_mut(pose_array, pose_count as usize) },
+-                Some(origin),
+-            );
++        if pose_count == 0 || pose_array.is_null() { return; }
++        let poses = unsafe { std::slice::from_raw_parts_mut(pose_array, pose_count as usize) };
++        poses.fill(vr::TrackedDevicePose_t::default());
++        if let Ok(input) = self.input.try_force(|_| Input::try_new(self.openxr.clone())) {
++            input.get_poses(poses, Some(origin));
++        }
+     }
+     fn SetDisplayVisibility(&self, _: bool) -> bool {
+         // Act as if we're limited to direct mode
+@@ -868,8 +892,16 @@ impl vr::IVRSystem026_Interface for System {
+                 .expect("Failed to get vulkan physical device") as _;
+         }
+     }
+-    fn GetDXGIOutputInfo(&self, _: *mut i32) {
+-        todo!()
++    fn GetDXGIOutputInfo(&self, index: *mut i32) {
++        #[cfg(target_vendor = "apple")]
++        {
++            // No verified mapping between the provider Metal device and the
++            // guest DXGI adapter registry is available. OpenVR specifies -1
++            // for an error instead of inventing an adapter index.
++            if let Some(index) = unsafe { index.as_mut() } { *index = -1; }
++        }
++        #[cfg(not(target_vendor = "apple"))]
++        { let _ = index; todo!() }
+     }
+     fn GetD3D9AdapterIndex(&self) -> i32 {
+         todo!()

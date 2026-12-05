@@ -1,0 +1,45 @@
+gptk/
+GPTK/
+*gptk*
+*GPTK*
+.DS_Store
+/build/
+/logs/
+
+*.exe
+*.o
+*.a
+*.E
+
+*.dll
+*.xcuserdatad/
+__pycache__/
+runs/
+VXRuntime/tests/shaders12/*.h
+
+# Standalone source repository: private inputs and generated artifacts.
+**/build/
+**/target/
+**/runs/
+**/logs/
+**/evidence/
+*.dylib
+*.so
+*.pdb
+*.app/
+*.framework/
+*.xcframework/
+*.dSYM/
+*.p[0-9]*.s
+.env
+.env.*
+*.pem
+*.key
+
+# Personal settings (team, bundle prefix, device id, private paths): copy local.example.sh to local/env.sh
+/local/
+
+# The AVP Play toolchain adapter: its description is written per state (make_manifest.py), and AVP Play puts the
+# icon and start picture it chose for the game beside the scripts.
+/tools/avpplay_toolchain/toolchain.json
+/tools/avpplay_toolchain/visionos/Assets.xcassets/
